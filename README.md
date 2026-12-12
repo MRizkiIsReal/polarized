@@ -1,3 +1,48 @@
+# Polarized
+
+**Polarized is a fork of [WinMac](https://github.com/sahib453/WinMac) by sahib453.** It adds motion-vector frame generation and a low-latency mode to WinMac's native Metal bridge. Both are opt-in switches. With neither set, the bridge behaves like upstream. Everything below the line after this section is upstream WinMac's README, unchanged.
+
+The only changed source file is `tools/macos/metal-bridge.sh`. The switches were tuned on a 16 GB MacBook Pro M5 with a 120 Hz display.
+
+## What it adds
+
+- **Frame generation, 2x / 3x / 4x (`WINMAC_FG_MODE=mvfg2x|mvfg3x|mvfg4x`).** It builds 1 to 3 frames between every two frames the title renders, from the title's depth and motion vectors. A separate present thread shows them, paced on the display's refresh grid, so the title's thread does not wait while each generated frame is shown. The frame counter shows the rate you see, plus the title's own frame time. `WINMAC_FG_MAX_LATENCY_MS=<ms>` limits how long the generated frames may delay the real one. By default they are spread evenly, with no limit.
+- **Low-latency mode (`WINMAC_LOW_LATENCY=on|boost`).** This does what NVIDIA Reflex "On" does, the way LatencyFleX and AMD Anti-Lag do it on any GPU. Each present waits until the GPU has finished the previous frame (100 ms at most), so the CPU never queues frames ahead of the GPU. `boost` also runs the present thread at the highest scheduling priority. NVIDIA Reflex itself needs an NVIDIA GPU and driver, so it cannot run on a Mac.
+
+## Build and run
+
+`./setup.sh` builds the bridge into `target/metal` as upstream does. It rebuilds the bridge whenever `tools/macos/metal-bridge.sh` changes. Then add the switches to the usual command:
+
+```sh
+WINMAC_FG_MODE=mvfg3x WINMAC_LOW_LATENCY=on WINMAC_SET=16gb \
+WINMAC_DRAW_SCALE=0.5 WINMAC_CROWD_DENSITY=0.25 WINMAC_TRAFFIC_DENSITY=0.25 WINMAC_METALFX_SHARPNESS=0.4 \
+tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+The second line is the picture preset used on 16 GB. It adds a little detail and sharpening without passing the 16 GB memory budget.
+
+Two lines in the log show the switches at work:
+
+- `winmac_metal: mvfg ... batches, made, skipped, dropped` appears every 600 frames.
+- `winmac_metal: low latency: presents held ...` also appears every 600 frames.
+
+**Measured on the 16 GB M5 in the city:**
+
+- The title renders about 22 fps; it is GPU-bound at about 45 ms a frame.
+- `mvfg3x` shows about 66 fps and costs about 3.4 ms of GPU time for each batch.
+- The generated frames delay the real frame by about 33 ms with 3x, and about 25 ms with 2x.
+- At a low base frame rate, generated frames can bend the edges of fast-moving objects.
+
+## Credits and license
+
+- [WinMac](https://github.com/sahib453/WinMac) by sahib453 (GPL-3.0): everything this fork builds on.
+- The frame generation kernels come from [MetalVI](https://github.com/ShivamCodesBS/MetalVI)'s MVFG by ShivamCodesBS (`wt/native/host/victory/victory-gpu/src/metal/mvfg.rs`, GPL-3.0), which was itself ported from larpcity/larp. One change was made: the guard for text baked into the frame is off, because WinMac draws its HUD on a separate plane.
+- The present worker and refresh-grid pacing follow [macbox-gdk](https://github.com/srt54558/macbox-gdk) (GPL-3.0).
+
+Polarized is under the GPL-3.0, like WinMac. See [LICENSE](LICENSE).
+
+---
+
 # WinMac
 
 ![WinMac: a program window above the layers WinMac, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)

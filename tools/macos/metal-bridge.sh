@@ -74,6 +74,19 @@ static id<MTLSharedEvent> event;
 static id<MTLFence> fence;
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+// WINMAC_FG_MODE=mvfg2x | mvfg3x | mvfg4x (or 2x, 3x, 4x): the frames shown for each real one, 0 off (present_mvfg).
+static int mvfg_mode(void)
+{
+    static int factor = -1;
+    if (factor < 0) {
+        const char *e = getenv("WINMAC_FG_MODE");
+        if (e && !strncasecmp(e, "mvfg", 4)) e += 4;
+        factor = (e && e[0] >= '2' && e[0] <= '4' && (e[1] == 'x' || e[1] == 'X') && !e[2]) ? e[0] - '0' : 0;
+    }
+    return factor;
+}
+// The refresh rate of the window's screen (fit_layer), for its pacing.
+static _Atomic int mvfg_hz;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
@@ -611,6 +624,12 @@ static CGSize fit_layer(void)
         // Frame interpolation holds two drawables at a time.
         if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
+        if (mvfg_mode()) {
+            NSView *v = (__bridge NSView *)metal_view;
+            NSScreen *screen = ([v isKindOfClass:[NSView class]] ? v.window.screen : nil) ?: NSScreen.mainScreen;
+            NSInteger hz = screen.maximumFramesPerSecond;
+            if (hz >= 20 && hz <= 500) atomic_store(&mvfg_hz, (int)hz);
+        }
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
@@ -1536,7 +1555,7 @@ static void mfx_fg_init_once(void)
     }
 #endif
     const char *fg = getenv("WINMAC_METALFX_FG");
-    if (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0) {
+    if (mvfg_mode() || (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0)) {
         mfx_fg_env = 1;
         if (mfx_fg_ok) {
             mfx_fg_enabled = 1;
@@ -2137,6 +2156,1281 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+
+// WINMAC_LOW_LATENCY=on | boost: Reflex's "On" as LatencyFleX and Anti-Lag do it on any GPU (NVIDIA Reflex itself needs
+// NVIDIA's driver). present() returns only once the GPU has drawn the frame before this one, so the title cannot queue a
+// second frame behind the one being drawn: its next frame starts, and reads its input, up to a frame later and that much
+// nearer the moment it is shown. It costs frame rate only where the title's CPU work and the GPU's stop overlapping.
+// `boost`: also the presenting thread at user-interactive QoS (performance cores first); macOS gives no control of the
+// GPU's clock, so that is all of Reflex's Boost there is to do. A present is held 100 ms at most.
+static int ll_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("WINMAC_LOW_LATENCY");
+        mode = !e ? 0 : !strcasecmp(e, "boost") ? 2 : (!strcmp(e, "1") || !strcasecmp(e, "on")) ? 1 : 0;
+        if (mode) fprintf(stderr, "winmac_metal: low latency %s\n", mode == 2 ? "boost" : "on");
+    }
+    return mode;
+}
+static u64 ll_seq, ll_done, ll_held_ns, ll_late;
+static pthread_mutex_t ll_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ll_cond = PTHREAD_COND_INITIALIZER;
+
+// From a present's completed handler (whatever its status): frame `seq` is drawn.
+static void ll_finished(u64 seq)
+{
+    pthread_mutex_lock(&ll_lock);
+    if (seq > ll_done) ll_done = seq;
+    pthread_cond_broadcast(&ll_cond);
+    pthread_mutex_unlock(&ll_lock);
+}
+
+// After committing frame `seq`, outside the submit lock: waits until frame `seq` - 1 is drawn.
+static void ll_hold(u64 seq)
+{
+    static __thread int raised;
+    if (ll_mode() == 2 && !raised) {
+        raised = 1;
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    u64 t0 = now_ns();
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 100000000;
+    if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+    int late = 0;
+    pthread_mutex_lock(&ll_lock);
+    while (ll_done + 1 < seq && !late) late = pthread_cond_timedwait(&ll_cond, &ll_lock, &until) != 0;
+    pthread_mutex_unlock(&ll_lock);
+    ll_held_ns += now_ns() - t0;
+    ll_late += (u64)late;
+    if (seq % 600 == 0) {
+        fprintf(stderr, "winmac_metal: low latency: presents held %.2f ms on average over 600 frames, %llu at the 100 ms limit\n",
+                ll_held_ns / 600.0 / 1e6, (unsigned long long)ll_late);
+        ll_held_ns = 0;
+        ll_late = 0;
+    }
+}
+
+// WINMAC_FG_MODE=mvfg2x | mvfg3x | mvfg4x (or 2x, 3x, 4x): frame generation by motion-vector forward warping, one to three
+// frames between every two the title presents. The kernels are MetalVI's MVFG (GPL-3.0, github.com/ShivamCodesBS/MetalVI
+// at 3cb340d, victory-gpu/src/metal/mvfg.rs, without its interface pass), fed with the depth and motion snapshots of the
+// temporal upscale (so the mode turns WINMAC_METALFX_FG's capture on; the settings menu's switch still turns it off).
+// Presentation leaves the title's thread, after macbox-gdk's present worker: present() draws every frame of the batch
+// into textures of its own and returns; a worker thread gets the drawables and presents the batch on the screen's refresh
+// grid, the made frames evenly between the real ones. WINMAC_FG_MAX_LATENCY_MS=<ms> caps how long the made frames hold the
+// real one back (default: no cap, even spacing; at least one refresh for each made frame).
+// One change to the kernels: F_NOTEXT turns off their guard for text drawn into the picture (a pixel the same in both frames
+// kept as it is). The title's text is not in this picture (it is the overlay plane, drawn after), and the guard cut a hole
+// in anything moving further than its own width in a frame (the background between its two places is the same in both).
+struct mvfg_consts { uint32_t rsz[2], rsza[2], osz[2]; float vscale[2], vscalea[2], t; uint32_t flags; float nearp, farp; };
+static NSString *const MVFG_SOURCE =
+    @"#include <metal_stdlib>\n"
+    @"using namespace metal;\n"
+    @"\n"
+    @"struct Constants {\n"
+    @"    uint2 rsz;\n"
+    @"    uint2 rszA;\n"
+    @"    uint2 osz;\n"
+    @"    float2 vscale;\n"
+    @"    float2 vscaleA;\n"
+    @"    float t;\n"
+    @"    uint flags;\n"
+    @"    float nearp;\n"
+    @"    float farp;\n"
+    @"};\n"
+    @"\n"
+    @"constant uint F_DEPTH_INVERTED = 1u;\n"
+    @"constant uint F_HDR            = 2u;\n"
+    @"constant uint F_SHOW_B         = 4u;\n"
+    @"constant uint F_NOGAP          = 8u;\n"
+    @"constant uint F_NOEDGE         = 16u;\n"
+    @"constant uint F_NOSHADE        = 32u;\n"
+    @"constant uint F_NOCORE         = 64u;\n"
+    @"constant uint F_NOBOTH         = 128u;\n"
+    @"constant uint F_MVFLIP         = 256u;\n"
+    @"constant uint F_NOTEXT         = 512u;\n"
+    @"constant uint F_NOFRINGE       = 0x80000000u;\n"
+    @"\n"
+    @"inline float rz_of(float d, uint flags) {\n"
+    @"    return (flags & F_DEPTH_INVERTED) != 0u ? d : (1.0 - d);\n"
+    @"}\n"
+    @"\n"
+    @"inline float meters(float rz, float nearp, float farp) {\n"
+    @"    const float n = min(nearp, farp);\n"
+    @"    const float f = max(nearp, farp);\n"
+    @"    const float far_inf = n / max(rz, 1e-9);\n"
+    @"    const float finite = n * f / (n + max(rz, 0.0) * (f - n));\n"
+    @"    return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);\n"
+    @"}\n"
+    @"\n"
+    @"inline bool mv_is_valid(float2 m, uint2 rsz) {\n"
+    @"    if (!all(isfinite(m))) {\n"
+    @"        return false;\n"
+    @"    }\n"
+    @"    // Reject engine sentinel / unrendered motion vectors (e.g. RAGE writes +/-10000.0\n"
+    @"    // into cutscene letterbox bars and unrendered regions). Uses squared length to avoid sqrt.\n"
+    @"    const float sentinel_lim = 0.75 * float(max(rsz.x, rsz.y));\n"
+    @"    return dot(m, m) <= sentinel_lim * sentinel_lim;\n"
+    @"}\n"
+    @"\n"
+    @"inline float2 mv_decode(float2 m, uint2 rsz, uint flags, thread bool &valid) {\n"
+    @"    if (!all(isfinite(m))) {\n"
+    @"        valid = false;\n"
+    @"        return float2(0.0, 0.0);\n"
+    @"    }\n"
+    @"    const float dim = float(max(rsz.x, rsz.y));\n"
+    @"    const float len2 = dot(m, m);\n"
+    @"    const float sentinel_lim = 0.75 * dim;\n"
+    @"    if (len2 > sentinel_lim * sentinel_lim) {\n"
+    @"        valid = false;\n"
+    @"        return float2(0.0, 0.0);\n"
+    @"    }\n"
+    @"    valid = true;\n"
+    @"    const float max_mv = 0.35 * dim;\n"
+    @"    if (len2 > max_mv * max_mv) {\n"
+    @"        m *= (max_mv * rsqrt(len2));\n"
+    @"    }\n"
+    @"    return (flags & F_MVFLIP) != 0u ? -m : m;\n"
+    @"}\n"
+    @"\n"
+    @"inline float2 mv_of(texture2d<float, access::read> tex, int2 q, float2 s, uint2 rsz, uint flags) {\n"
+    @"    bool valid = false;\n"
+    @"    return mv_decode(tex.read(uint2(q)).xy * s, rsz, flags, valid);\n"
+    @"}\n"
+    @"\n"
+    @"inline float rzB_at(texture2d<float, access::read> depthB, int2 q, uint2 rsz, uint flags) {\n"
+    @"    int2 c = clamp(q, int2(0, 0), int2(rsz) - 1);\n"
+    @"    return rz_of(depthB.read(uint2(c)).x, flags);\n"
+    @"}\n"
+    @"\n"
+    @"inline float rzA_at(texture2d<float, access::read> depthA, int2 q, uint2 rszA, uint flags) {\n"
+    @"    int2 c = clamp(q, int2(0, 0), int2(rszA) - 1);\n"
+    @"    return rz_of(depthA.read(uint2(c)).x, flags);\n"
+    @"}\n"
+    @"\n"
+    @"inline float2 mB_at(texture2d<float, access::read> mvB, int2 q, uint2 rsz, float2 vscale, uint flags) {\n"
+    @"    int2 c = clamp(q, int2(0, 0), int2(rsz) - 1);\n"
+    @"    return mv_of(mvB, c, vscale, rsz, flags);\n"
+    @"}\n"
+    @"\n"
+    @"inline float2 mA_at(texture2d<float, access::read> mvA, int2 q, uint2 rszA, float2 vscaleA, uint flags) {\n"
+    @"    int2 c = clamp(q, int2(0, 0), int2(rszA) - 1);\n"
+    @"    return mv_of(mvA, c, vscaleA, rszA, flags);\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 1: dilate B's motion by nearest depth + object-edge disambiguation\n"
+    @"// Fast path: reads each 3x3 neighbor once, tracks min depth inline, and skips\n"
+    @"// the outer 8-tap silhouette ring on flat interior pixels (~85%+ of the frame).\n"
+    @"kernel void mvfg_prep(\n"
+    @"    constant Constants &C [[buffer(0)]],\n"
+    @"    texture2d<float, access::read> depthB [[texture(0)]],\n"
+    @"    texture2d<float, access::read> mvB [[texture(1)]],\n"
+    @"    texture2d<float, access::write> dil [[texture(2)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    const int2 o = int2(id);\n"
+    @"    if (o.x >= int(C.rsz.x) || o.y >= int(C.rsz.y)) return;\n"
+    @"\n"
+    @"    // If this pixel itself holds a sentinel/invalid motion vector (e.g. cutscene letterbox\n"
+    @"    // bar cleared to +/-10000 with near depth), emit an invalid dil entry so it never\n"
+    @"    // scatters across the image or dilates into adjacent scene edges.\n"
+    @"    bool center_valid = false;\n"
+    @"    const float2 center_m = mv_decode(mvB.read(id).xy * C.vscale, C.rsz, C.flags, center_valid);\n"
+    @"    if (!center_valid) {\n"
+    @"        dil.write(float4(0.0, 0.0, 0.0, 0.0), id);\n"
+    @"        return;\n"
+    @"    }\n"
+    @"\n"
+    @"    const int2 max_c = int2(C.rsz) - 1;\n"
+    @"    const float center_d = rz_of(depthB.read(id).x, C.flags);\n"
+    @"    float bd = center_d;\n"
+    @"    float2 bm = center_m;\n"
+    @"    float fd = 1e30;\n"
+    @"    float2 fm = float2(0.0, 0.0);\n"
+    @"\n"
+    @"    // 3x3 inner ring: single texture read per tap (reuses center tap).\n"
+    @"    float2 inner_m[9];\n"
+    @"    float inner_d[9];\n"
+    @"    int idx = 0;\n"
+    @"    for (int dy = -1; dy <= 1; ++dy) {\n"
+    @"        for (int dx = -1; dx <= 1; ++dx) {\n"
+    @"            float2 m;\n"
+    @"            float d;\n"
+    @"            bool ok;\n"
+    @"            if (dx == 0 && dy == 0) {\n"
+    @"                m = center_m;\n"
+    @"                d = center_d;\n"
+    @"                ok = true;\n"
+    @"            } else {\n"
+    @"                const int2 q = clamp(o + int2(dx, dy), int2(0, 0), max_c);\n"
+    @"                m = mv_decode(mvB.read(uint2(q)).xy * C.vscale, C.rsz, C.flags, ok);\n"
+    @"                d = rz_of(depthB.read(uint2(q)).x, C.flags);\n"
+    @"                if (ok && d > bd) {\n"
+    @"                    bd = d;\n"
+    @"                    bm = m;\n"
+    @"                }\n"
+    @"                const float dc = max(d, 0.0);\n"
+    @"                if (dc < fd) {\n"
+    @"                    fd = dc;\n"
+    @"                    fm = m;\n"
+    @"                }\n"
+    @"            }\n"
+    @"            inner_m[idx] = m;\n"
+    @"            inner_d[idx] = d;\n"
+    @"            ++idx;\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    if (bd > 0.0 && (C.flags & F_NOEDGE) == 0u) {\n"
+    @"        const float zn = meters(bd, C.nearp, C.farp);\n"
+    @"        // Only sample the outer radius-2 ring when a depth discontinuity exists nearby.\n"
+    @"        float zf = meters(fd, C.nearp, C.farp);\n"
+    @"        if (zf > zn * 1.2 + 0.1) {\n"
+    @"            const int2 DIRS[8] = {\n"
+    @"                int2(2, 0), int2(2, 2), int2(0, 2), int2(-2, 2),\n"
+    @"                int2(-2, 0), int2(-2, -2), int2(0, -2), int2(2, -2)\n"
+    @"            };\n"
+    @"            float2 outer_m[8];\n"
+    @"            float outer_d[8];\n"
+    @"            for (int i = 0; i < 8; ++i) {\n"
+    @"                const int2 q = clamp(o + DIRS[i], int2(0, 0), max_c);\n"
+    @"                bool ok = false;\n"
+    @"                outer_m[i] = mv_decode(mvB.read(uint2(q)).xy * C.vscale, C.rsz, C.flags, ok);\n"
+    @"                outer_d[i] = rz_of(depthB.read(uint2(q)).x, C.flags);\n"
+    @"                const float dc = max(outer_d[i], 0.0);\n"
+    @"                if (dc < fd) {\n"
+    @"                    fd = dc;\n"
+    @"                    fm = outer_m[i];\n"
+    @"                }\n"
+    @"            }\n"
+    @"            const float thresh = bd * 0.9;\n"
+    @"            float best2 = -1.0;\n"
+    @"            for (int j = 0; j < 9; ++j) {\n"
+    @"                if (inner_d[j] > thresh) {\n"
+    @"                    const float2 diff = inner_m[j] - fm;\n"
+    @"                    const float e2 = dot(diff, diff);\n"
+    @"                    if (e2 > best2) {\n"
+    @"                        best2 = e2;\n"
+    @"                        bm = inner_m[j];\n"
+    @"                    }\n"
+    @"                }\n"
+    @"            }\n"
+    @"            for (int j = 0; j < 8; ++j) {\n"
+    @"                if (outer_d[j] > thresh) {\n"
+    @"                    const float2 diff = outer_m[j] - fm;\n"
+    @"                    const float e2 = dot(diff, diff);\n"
+    @"                    if (e2 > best2) {\n"
+    @"                        best2 = e2;\n"
+    @"                        bm = outer_m[j];\n"
+    @"                    }\n"
+    @"                }\n"
+    @"            }\n"
+    @"        }\n"
+    @"    }\n"
+    @"    dil.write(float4(bm, max(bd, 0.0), 1.0), id);\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 0: clear keys buffer and pyramid level 0\n"
+    @"kernel void mvfg_clear(\n"
+    @"    constant Constants &C [[buffer(0)]],\n"
+    @"    device uint *keys [[buffer(1)]],\n"
+    @"    texture2d<float, access::write> lvl0 [[texture(0)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (id.x >= C.rsz.x || id.y >= C.rsz.y) return;\n"
+    @"    keys[id.y * C.rsz.x + id.x] = 0u;\n"
+    @"    lvl0.write(float4(0.0), id);\n"
+    @"}\n"
+    @"\n"
+    @"inline uint scatter_key(float4 v) {\n"
+    @"    uint key = 1u;\n"
+    @"    if (v.z > 0.0) {\n"
+    @"        const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0);\n"
+    @"        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;\n"
+    @"    }\n"
+    @"    return key;\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 2: scatter keys (2x2 footprint, atomic max selects nearest)\n"
+    @"kernel void mvfg_scatter_keys(\n"
+    @"    constant Constants &C [[buffer(0)]],\n"
+    @"    device atomic_uint *keys [[buffer(1)]],\n"
+    @"    device const uint *cut_flag [[buffer(2)]],\n"
+    @"    texture2d<float, access::read> dil [[texture(0)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (cut_flag[0] != 0u) return;\n"
+    @"    const int2 o = int2(id);\n"
+    @"    if (o.x >= int(C.rsz.x) || o.y >= int(C.rsz.y)) return;\n"
+    @"    const float4 v = dil.read(id);\n"
+    @"    if (v.w < 0.5) return;\n"
+    @"    const uint key = scatter_key(v);\n"
+    @"    const float2 pos = float2(o) + (1.0 - C.t) * v.xy;\n"
+    @"    const int2 f = int2(floor(pos));\n"
+    @"    for (int j = 0; j < 4; ++j) {\n"
+    @"        const int2 q = f + int2(j & 1, j >> 1);\n"
+    @"        if (q.x < 0 || q.y < 0 || q.x >= int(C.rsz.x) || q.y >= int(C.rsz.y)) continue;\n"
+    @"        const uint idx = uint(q.y) * C.rsz.x + uint(q.x);\n"
+    @"        atomic_fetch_max_explicit(&keys[idx], key, memory_order_relaxed);\n"
+    @"    }\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 3: scatter motion winners into pyramid level 0\n"
+    @"kernel void mvfg_scatter_motion(\n"
+    @"    constant Constants &C [[buffer(0)]],\n"
+    @"    device const uint *keys [[buffer(1)]],\n"
+    @"    device const uint *cut_flag [[buffer(2)]],\n"
+    @"    texture2d<float, access::read> dil [[texture(0)]],\n"
+    @"    texture2d<float, access::write> lvl0 [[texture(1)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    if (cut_flag[0] != 0u) return;\n"
+    @"    const int2 o = int2(id);\n"
+    @"    if (o.x >= int(C.rsz.x) || o.y >= int(C.rsz.y)) return;\n"
+    @"    const float4 v = dil.read(id);\n"
+    @"    if (v.w < 0.5) return;\n"
+    @"    const uint key = scatter_key(v);\n"
+    @"    const float2 pos = float2(o) + (1.0 - C.t) * v.xy;\n"
+    @"    const int2 f = int2(floor(pos));\n"
+    @"    const float4 out_v = float4(v.xy, v.z, 1.0);\n"
+    @"    for (int j = 0; j < 4; ++j) {\n"
+    @"        const int2 q = f + int2(j & 1, j >> 1);\n"
+    @"        if (q.x < 0 || q.y < 0 || q.x >= int(C.rsz.x) || q.y >= int(C.rsz.y)) continue;\n"
+    @"        const uint idx = uint(q.y) * C.rsz.x + uint(q.x);\n"
+    @"        if (keys[idx] == key) {\n"
+    @"            lvl0.write(out_v, uint2(q));\n"
+    @"        }\n"
+    @"    }\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 4: pyramid down (each coarse cell takes its farthest valid child)\n"
+    @"kernel void mvfg_pyr_down(\n"
+    @"    texture2d<float, access::read> fine [[texture(0)]],\n"
+    @"    texture2d<float, access::write> coarse [[texture(1)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    const uint sw = fine.get_width();\n"
+    @"    const uint sh = fine.get_height();\n"
+    @"    const uint dw = coarse.get_width();\n"
+    @"    const uint dh = coarse.get_height();\n"
+    @"    if (id.x >= dw || id.y >= dh) return;\n"
+    @"\n"
+    @"    float4 best = float4(0.0);\n"
+    @"    float bd = 1e30;\n"
+    @"    for (int j = 0; j < 4; ++j) {\n"
+    @"        const uint2 q = id * 2u + uint2(uint(j & 1), uint(j >> 1));\n"
+    @"        if (q.x >= sw || q.y >= sh) continue;\n"
+    @"        const float4 v = fine.read(q);\n"
+    @"        if (v.w > 0.5 && v.z < bd) {\n"
+    @"            bd = v.z;\n"
+    @"            best = v;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    coarse.write(best, id);\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 5: pyramid up (a hole takes its parent)\n"
+    @"kernel void mvfg_pyr_up(\n"
+    @"    texture2d<float, access::read_write> fine [[texture(0)]],\n"
+    @"    texture2d<float, access::read> coarse [[texture(1)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    const uint fw = fine.get_width();\n"
+    @"    const uint fh = fine.get_height();\n"
+    @"    const uint pw = coarse.get_width();\n"
+    @"    const uint ph = coarse.get_height();\n"
+    @"    if (id.x >= fw || id.y >= fh) return;\n"
+    @"    if (fine.read(id).w > 0.5) return;\n"
+    @"    const uint2 pq = min(id / 2u, uint2(pw - 1u, ph - 1u));\n"
+    @"    const float4 p = coarse.read(pq);\n"
+    @"    if (p.w > 0.5) {\n"
+    @"        fine.write(float4(p.xyz, 1.0), id);\n"
+    @"    }\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 pq_encode(float3 lin) {\n"
+    @"    const float3 y = pow(max(lin * (80.0 / 10000.0), 0.0), 0.1593017578);\n"
+    @"    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 pq_decode(float3 e) {\n"
+    @"    const float3 p = pow(max(e, 0.0), 1.0 / 78.84375);\n"
+    @"    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);\n"
+    @"}\n"
+    @"\n"
+    @"inline float4 enc_255(float4 c, uint flags) {\n"
+    @"    return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0;\n"
+    @"}\n"
+    @"\n"
+    @"inline float4 out_of_255(float3 c, float a, uint flags) {\n"
+    @"    if ((flags & F_HDR) != 0u) {\n"
+    @"        return float4(pq_decode(c / 255.0), a);\n"
+    @"    }\n"
+    @"    return float4(saturate(c / 255.0), saturate(a / 255.0));\n"
+    @"}\n"
+    @"\n"
+    @"inline float4 fetch_255(texture2d<float, access::sample> s, int2 q, uint2 osz, uint flags) {\n"
+    @"    int2 c = clamp(q, int2(0, 0), int2(osz) - 1);\n"
+    @"    return enc_255(s.read(uint2(c)), flags);\n"
+    @"}\n"
+    @"\n"
+    @"inline float4 bilinear_255(texture2d<float, access::sample> s, sampler lin, float2 q, uint2 osz, uint flags) {\n"
+    @"    const float2 lim = float2(osz);\n"
+    @"    const float2 qc = clamp(q, float2(0.5), max(lim - float2(0.5), float2(0.5)));\n"
+    @"    return enc_255(s.sample(lin, qc / lim, level(0.0)), flags);\n"
+    @"}\n"
+    @"\n"
+    @"inline float3 lp5(texture2d<float, access::sample> s, float2 q, uint2 osz, uint flags) {\n"
+    @"    const int2 c = int2(q);\n"
+    @"    float3 a = float3(0.0);\n"
+    @"    for (int k = 0; k < 5; ++k) {\n"
+    @"        const int2 off = k == 0 ? int2(0, 0) : int2((k & 1) != 0 ? 8 : -8, k > 2 ? 8 : -8);\n"
+    @"        a += fetch_255(s, c + off, osz, flags).rgb;\n"
+    @"    }\n"
+    @"    return a / 5.0;\n"
+    @"}\n"
+    @"\n"
+    @"inline bool near_edge(\n"
+    @"    bool inA_,\n"
+    @"    int2 q,\n"
+    @"    float zP,\n"
+    @"    texture2d<float, access::read> depthA,\n"
+    @"    texture2d<float, access::read> depthB,\n"
+    @"    constant Constants &C)\n"
+    @"{\n"
+    @"    for (int k = 0; k < 4; ++k) {\n"
+    @"        const int2 n = q + (k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1));\n"
+    @"        float d = inA_ ? rzA_at(depthA, n, C.rszA, C.flags) : rzB_at(depthB, n, C.rsz, C.flags);\n"
+    @"        if (meters(d, C.nearp, C.farp) < zP * 0.8 - 0.1) return true;\n"
+    @"    }\n"
+    @"    return false;\n"
+    @"}\n"
+    @"\n"
+    @"// Cutscene / hard shot-cut detector: samples a 16x16 grid across frameA and frameB.\n"
+    @"// If >= 60% of sampled pixels jumped by > 42/255 luma, sets cut_flag[0] = 1 so\n"
+    @"// mvfg_resolve outputs clean frameB instead of smearing or flickering across cuts\n"
+    @"// where the title did not set `reset`.\n"
+    @"kernel void mvfg_cut_check(\n"
+    @"    constant Constants &C [[buffer(0)]],\n"
+    @"    device uint *cut_flag [[buffer(1)]],\n"
+    @"    texture2d<float, access::sample> frameA [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> frameB [[texture(1)]],\n"
+    @"    uint2 lid [[thread_position_in_threadgroup]])\n"
+    @"{\n"
+    @"    threadgroup atomic_uint big_diffs;\n"
+    @"    if (lid.x == 0u && lid.y == 0u) {\n"
+    @"        atomic_store_explicit(&big_diffs, 0u, memory_order_relaxed);\n"
+    @"    }\n"
+    @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    @"\n"
+    @"    // Sample interior (15%..85% vertically to avoid cutscene letterbox bars).\n"
+    @"    const float2 uv = float2((float(lid.x) + 0.5) / 16.0, 0.15 + 0.70 * ((float(lid.y) + 0.5) / 16.0));\n"
+    @"    const uint2 p = clamp(uint2(uv * float2(C.osz)), uint2(0u), C.osz - 1u);\n"
+    @"    const float3 a = enc_255(frameA.read(p), C.flags).rgb;\n"
+    @"    const float3 b = enc_255(frameB.read(p), C.flags).rgb;\n"
+    @"    const float3 d = abs(a - b);\n"
+    @"    const float mx = max(d.r, max(d.g, d.b));\n"
+    @"    if (mx > 30.0) {\n"
+    @"        atomic_fetch_add_explicit(&big_diffs, 1u, memory_order_relaxed);\n"
+    @"    }\n"
+    @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    @"\n"
+    @"    if (lid.x == 0u && lid.y == 0u) {\n"
+    @"        cut_flag[0] = (atomic_load_explicit(&big_diffs, memory_order_relaxed) >= 120u) ? 1u : 0u;\n"
+    @"    }\n"
+    @"}\n"
+    @"\n"
+    @"// Pass 6: resolve generated frame at time t\n"
+    @"kernel void mvfg_resolve(\n"
+    @"    constant Constants &C [[buffer(0)]],\n"
+    @"    device const uint *keys [[buffer(1)]],\n"
+    @"    device const uint *cut_flag [[buffer(2)]],\n"
+    @"    texture2d<float, access::sample> frameA [[texture(0)]],\n"
+    @"    texture2d<float, access::sample> frameB [[texture(1)]],\n"
+    @"    texture2d<float, access::read> depthB [[texture(2)]],\n"
+    @"    texture2d<float, access::read> mvB [[texture(3)]],\n"
+    @"    texture2d<float, access::read> depthA [[texture(4)]],\n"
+    @"    texture2d<float, access::read> mvA [[texture(5)]],\n"
+    @"    texture2d<float, access::read> lvl0 [[texture(6)]],\n"
+    @"    texture2d<float, access::write> outImg [[texture(7)]],\n"
+    @"    sampler linearClamp [[sampler(0)]],\n"
+    @"    uint2 id [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    const int2 p = int2(id);\n"
+    @"    if (p.x >= int(C.osz.x) || p.y >= int(C.osz.y)) return;\n"
+    @"    if ((C.flags & F_SHOW_B) != 0u || cut_flag[0] != 0u) {\n"
+    @"        outImg.write(frameB.read(id), id);\n"
+    @"        return;\n"
+    @"    }\n"
+    @"    // Cutscene letterbox bar guard: if both frames are solid black here (top/bottom\n"
+    @"    // letterbox bars), keep pure black without warping scene pixels into the bar.\n"
+    @"    const float4 a0_pre = fetch_255(frameA, p, C.osz, C.flags);\n"
+    @"    const float4 b0_pre = fetch_255(frameB, p, C.osz, C.flags);\n"
+    @"    const bool in_bar_zone = (float(p.y) < float(C.osz.y) * 0.14) || (float(p.y) > float(C.osz.y) * 0.86);\n"
+    @"    if (in_bar_zone && max(a0_pre.r, max(a0_pre.g, a0_pre.b)) < 1.5 && max(b0_pre.r, max(b0_pre.g, b0_pre.b)) < 1.5) {\n"
+    @"        outImg.write(float4(0.0, 0.0, 0.0, 1.0), id);\n"
+    @"        return;\n"
+    @"    }\n"
+    @"\n"
+    @"    const float2 sc = float2(C.osz) / float2(C.rsz);\n"
+    @"    const float2 scA = float2(C.osz) / float2(C.rszA);\n"
+    @"    const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(C.rsz) - 1);\n"
+    @"    float4 v = lvl0.read(uint2(r));\n"
+    @"    if (v.w < 0.5) {\n"
+    @"        v = float4(mB_at(mvB, r, C.rsz, C.vscale, C.flags), rzB_at(depthB, r, C.rsz, C.flags), 1.0);\n"
+    @"    }\n"
+    @"\n"
+    @"    const bool hole = keys[uint(r.y) * C.rsz.x + uint(r.x)] == 0u;\n"
+    @"    bool offB = false;\n"
+    @"    if (hole && (C.flags & F_NOCORE) == 0u) {\n"
+    @"        float2 M = v.xy;\n"
+    @"        const float2 pr = (float2(p) + 0.5) / sc;\n"
+    @"        const float2 rlim = float2(C.rsz);\n"
+    @"        for (int it = 0; it < 4 && !offB; ++it) {\n"
+    @"            const float2 d = (1.0 - C.t) * M;\n"
+    @"            float2 q = pr - d;\n"
+    @"            const bool out_ = !(all(q >= float2(0.0)) && all(q < rlim));\n"
+    @"            if (out_) {\n"
+    @"                float s = 1.0;\n"
+    @"                if (q.x < 0.5) s = min(s, (pr.x - 0.5) / max(d.x, 1e-3));\n"
+    @"                if (q.x > rlim.x - 0.5) s = min(s, (pr.x - (rlim.x - 0.5)) / min(d.x, -1e-3));\n"
+    @"                if (q.y < 0.5) s = min(s, (pr.y - 0.5) / max(d.y, 1e-3));\n"
+    @"                if (q.y > rlim.y - 0.5) s = min(s, (pr.y - (rlim.y - 0.5)) / min(d.y, -1e-3));\n"
+    @"                q = pr - max(s, 0.0) * d;\n"
+    @"            }\n"
+    @"            const int2 iq = clamp(int2(q), int2(0, 0), int2(C.rsz) - 1);\n"
+    @"            const float2 n = mB_at(mvB, iq, C.rsz, C.vscale, C.flags);\n"
+    @"            if (out_ && length(n - M) < 0.25 * length(M) + 2.0) {\n"
+    @"                offB = true;\n"
+    @"                v.xyz = float3(n, rzB_at(depthB, iq, C.rsz, C.flags));\n"
+    @"            }\n"
+    @"            M = n;\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    if (hole && !offB && (C.flags & F_NOGAP) == 0u) {\n"
+    @"        float2 cm = v.xy;\n"
+    @"        float3 best = v.xyz;\n"
+    @"        float3 near_ = v.xyz;\n"
+    @"        float best_z = -1.0;\n"
+    @"        float near_r = 1e30;\n"
+    @"        for (int it = 0; it < 5; ++it) {\n"
+    @"            const float2 q = ((float2(p) + 0.5) / sc + C.t * cm) * (sc / scA);\n"
+    @"            const bool in_ = all(q >= float2(0.0)) && all(q < float2(C.rszA));\n"
+    @"            const int2 iq = clamp(int2(q), int2(0, 0), int2(C.rszA) - 1);\n"
+    @"            const float2 am = mA_at(mvA, iq, C.rszA, C.vscaleA, C.flags);\n"
+    @"            const float ad = rzA_at(depthA, iq, C.rszA, C.flags);\n"
+    @"            const float rr = length(am - cm);\n"
+    @"            if (in_ && rr < near_r) {\n"
+    @"                near_r = rr;\n"
+    @"                near_ = float3(cm, ad);\n"
+    @"            }\n"
+    @"            const float mz = meters(ad, C.nearp, C.farp);\n"
+    @"            if (in_ && rr < max(2.0, 0.25 * length(cm)) && mz > best_z) {\n"
+    @"                best_z = mz;\n"
+    @"                best = float3(cm, ad);\n"
+    @"            }\n"
+    @"            cm = am;\n"
+    @"        }\n"
+    @"        v.xyz = best_z >= 0.0 ? best : near_;\n"
+    @"    }\n"
+    @"\n"
+    @"    const float2 m = v.xy * sc;\n"
+    @"    const float2 c = float2(p) + 0.5;\n"
+    @"    const float2 qA = c + C.t * m;\n"
+    @"    const float2 qB = c - (1.0 - C.t) * m;\n"
+    @"    const float4 cA = bilinear_255(frameA, linearClamp, qA, C.osz, C.flags);\n"
+    @"    const float4 cB = bilinear_255(frameB, linearClamp, qB, C.osz, C.flags);\n"
+    @"    const float2 lim = float2(C.osz);\n"
+    @"    const bool inA = all(qA >= float2(0.0)) && all(qA < lim);\n"
+    @"    const bool inB = all(qB >= float2(0.0)) && all(qB < lim);\n"
+    @"    bool visA = inA;\n"
+    @"    float softA = 1.0;\n"
+    @"    float2 mA_land = float2(1e4, 1e4);\n"
+    @"    const bool visB0 = !hole && inB;\n"
+    @"\n"
+    @"    // Prevent cutscene letterbox black bars from bleeding/flickering into scene pixels.\n"
+    @"    const float b0_luma = max(b0_pre.r, max(b0_pre.g, b0_pre.b));\n"
+    @"    if (b0_luma > 4.0) {\n"
+    @"        if (visA && (qA.y < lim.y * 0.14 || qA.y > lim.y * 0.86) && max(cA.r, max(cA.g, cA.b)) < 1.5) {\n"
+    @"            visA = false;\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    const float zP = meters(v.z, C.nearp, C.farp);\n"
+    @"    if (visA) {\n"
+    @"        const int2 ra = clamp(int2(qA / scA), int2(0, 0), int2(C.rszA) - 1);\n"
+    @"        mA_land = mA_at(mvA, ra, C.rszA, C.vscaleA, C.flags);\n"
+    @"        const float zA = meters(rzA_at(depthA, ra, C.rszA, C.flags), C.nearp, C.farp);\n"
+    @"        const float far_k = (C.flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;\n"
+    @"        visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;\n"
+    @"        if (visA && visB0) {\n"
+    @"            const float lim_m = max(4.0, 0.6 * length(v.xy));\n"
+    @"            softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    bool visB = visB0;\n"
+    @"    if (b0_luma > 4.0 && visB && (qB.y < lim.y * 0.14 || qB.y > lim.y * 0.86) && max(cB.r, max(cB.g, cB.b)) < 1.5) {\n"
+    @"        visB = false;\n"
+    @"    }\n"
+    @"    if (visA && visB && (C.flags & F_NOFRINGE) == 0u) {\n"
+    @"        const bool eA = near_edge(true, int2(qA / scA), zP, depthA, depthB, C);\n"
+    @"        const bool eB = near_edge(false, int2(qB / sc), zP, depthA, depthB, C);\n"
+    @"        if (eA && !eB) visA = false;\n"
+    @"        else if (eB && !eA) visB = false;\n"
+    @"    }\n"
+    @"\n"
+    @"    const float few = (C.flags & F_NOCORE) == 0u ? 200.0 : 48.0;\n"
+    @"    const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);\n"
+    @"    const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);\n"
+    @"    const float shA = visA ? (1.0 - C.t) * softA * max(fA, 0.02) : 0.0;\n"
+    @"    const float shB = visB ? C.t * max(fB, 0.02) : 0.0;\n"
+    @"    const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : (1.0 - C.t);\n"
+    @"    const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;\n"
+    @"    float4 o = cA * wA + cB * (1.0 - wA);\n"
+    @"\n"
+    @"    // Reuse the unwarped reads from the letterbox guard instead of re-fetching frameA/frameB.\n"
+    @"    const float4 a0 = a0_pre;\n"
+    @"    const float4 b0 = b0_pre;\n"
+    @"    const float3 dd = abs(a0.rgb - b0.rgb);\n"
+    @"    const float du = max(dd.r, max(dd.g, dd.b));\n"
+    @"    const float3 dwv = abs(cA.rgb - cB.rgb);\n"
+    @"    const float dw = max(dwv.r, max(dwv.g, dwv.b));\n"
+    @"\n"
+    @"    if ((C.flags & F_NOSHADE) == 0u) {\n"
+    @"        bool want = false;\n"
+    @"        float kdis = 1.0;\n"
+    @"        if (visA && visB && wA > 0.05 && wA < 0.95 && (C.flags & (F_NOCORE | F_NOBOTH)) == 0u) {\n"
+    @"            kdis = saturate((dw - 10.0) / 10.0);\n"
+    @"            if (min(fA, fB) < 1.0) {\n"
+    @"                kdis = max(kdis, saturate((abs(wA - 0.5) * 2.0 - 0.1) / 0.8));\n"
+    @"            }\n"
+    @"            want = kdis > 0.0;\n"
+    @"        } else if (wA <= 0.05 && !hole && inA && inB) {\n"
+    @"            want = length(mA_land) * sc.x < 16.0;\n"
+    @"        } else if (wA >= 0.95 && hole && inA) {\n"
+    @"            want = !inB;\n"
+    @"            if (inB) {\n"
+    @"                const float2 mBq = mB_at(mvB, int2(qB / sc), C.rsz, C.vscale, C.flags);\n"
+    @"                want = length(mBq - v.xy) < 0.35 * length(v.xy) + 2.0;\n"
+    @"                if (!want && (C.flags & F_NOCORE) == 0u) {\n"
+    @"                    const float2 u = c - (1.0 - C.t) * mBq * sc;\n"
+    @"                    want = !(all(u >= float2(0.0)) && all(u < lim));\n"
+    @"                }\n"
+    @"            }\n"
+    @"        }\n"
+    @"        if (want) {\n"
+    @"            const float3 A0 = lp5(frameA, float2(p), C.osz, C.flags);\n"
+    @"            const float3 B0 = lp5(frameB, float2(p), C.osz, C.flags);\n"
+    @"            const float3 d0 = abs(A0 - B0);\n"
+    @"            const float kst = kdis * (1.0 - saturate((max(d0.r, max(d0.g, d0.b)) - 6.0) / 6.0));\n"
+    @"            if (kst > 0.0 && (C.flags & F_NOCORE) == 0u) {\n"
+    @"                o.rgb = mix(o.rgb, a0.rgb * (1.0 - C.t) + b0.rgb * C.t, kst);\n"
+    @"            } else if (kst > 0.0) {\n"
+    @"                const float3 Aw = lp5(frameA, qA, C.osz, C.flags);\n"
+    @"                const float3 Bw = lp5(frameB, qB, C.osz, C.flags);\n"
+    @"                o.rgb = clamp(o.rgb + kst * ((A0 * (1.0 - C.t) + B0 * C.t) - (Aw * wA + Bw * (1.0 - wA))), 0.0, 255.0);\n"
+    @"            }\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy)) {\n"
+    @"        o = a0 * (1.0 - C.t) + b0 * C.t;\n"
+    @"    }\n"
+    @"\n"
+    @"    bool thin = false;\n"
+    @"    if (visA && visB && (du < 2.5 || (du < 0.25 * dw && du < 24.0 && dw > 48.0))) {\n"
+    @"        const float dA0 = rzA_at(depthA, int2(float2(p) / scA), C.rszA, C.flags);\n"
+    @"        const float z0 = min(meters(dA0, C.nearp, C.farp), meters(rzB_at(depthB, r, C.rsz, C.flags), C.nearp, C.farp));\n"
+    @"        thin = z0 > 15.0 && zP < z0 * 0.9;\n"
+    @"    }\n"
+    @"    bool text_here = false;\n"
+    @"    if ((C.flags & F_NOTEXT) == 0u && du < 2.5 && dot(m, m) > 4.0 && !thin) {\n"
+    @"        int ns = 0;\n"
+    @"        for (int k = 0; k < 4; ++k) {\n"
+    @"            const int2 n = p + (k == 0 ? int2(2, 0) : k == 1 ? int2(-2, 0) : k == 2 ? int2(0, 2) : int2(0, -2));\n"
+    @"            const float3 dn = abs(fetch_255(frameA, n, C.osz, C.flags).rgb - fetch_255(frameB, n, C.osz, C.flags).rgb);\n"
+    @"            ns += max(dn.r, max(dn.g, dn.b)) < 2.5 ? 1 : 0;\n"
+    @"        }\n"
+    @"        text_here = ns >= 3;\n"
+    @"    }\n"
+    @"    if (text_here) {\n"
+    @"        o = (a0 + b0) * 0.5;\n"
+    @"    } else if (visA && visB && !thin) {\n"
+    @"        if (du < 0.25 * dw && du < 24.0 && dw > 48.0) {\n"
+    @"            o = a0 * (1.0 - C.t) + b0 * C.t;\n"
+    @"        }\n"
+    @"    }\n"
+    @"\n"
+    @"    // Disocclusion / double-image ghost suppression: when both warped samples disagree\n"
+    @"    // strongly (common on fast-moving limbs at 8-15 real FPS), bias cleanly toward the\n"
+    @"    // closer-in-time frame instead of averaging mismatched foreground + background colors.\n"
+    @"    if (visA && visB && dw > 40.0) {\n"
+    @"        const float ghost_k = saturate((dw - 40.0) / 40.0);\n"
+    @"        const float4 prefer = (C.t >= 0.5) ? cB : cA;\n"
+    @"        o = mix(o, prefer, ghost_k * 0.85);\n"
+    @"    }\n"
+    @"\n"
+    @"    if (!all(isfinite(o.rgb))) {\n"
+    @"        o = a0 * (1.0 - C.t) + b0 * C.t;\n"
+    @"    }\n"
+    @"\n"
+    @"    outImg.write(out_of_255(o.rgb, b0.a, C.flags), id);\n"
+    @"}\n"
+    @"\n"
+    ;
+enum { MV_CUT, MV_PREP, MV_CLEAR, MV_KEYS, MV_MOTION, MV_DOWN, MV_UP, MV_RESOLVE, MV_COUNT };
+#define MVFG_LEVELS 7
+#define MVFG_SLOTS 3
+static id<MTLComputePipelineState> mvfg_pso[MV_COUNT];
+static id<MTLSamplerState> mvfg_sampler;
+static int mvfg_ready;
+static id<MTLTexture> mvfg_dil, mvfg_lvl[MVFG_LEVELS], mvfg_gen[3];
+static id<MTLBuffer> mvfg_keys, mvfg_cut;
+static NSUInteger mvfg_rw, mvfg_rh, mvfg_ow, mvfg_oh;
+static MTLPixelFormat mvfg_ofmt;
+
+static int mvfg_pipelines(void)
+{
+    if (mvfg_ready) return mvfg_ready > 0;
+    mvfg_ready = -1;
+    static const char *names[MV_COUNT] = { "mvfg_cut_check", "mvfg_prep", "mvfg_clear", "mvfg_scatter_keys",
+                                           "mvfg_scatter_motion", "mvfg_pyr_down", "mvfg_pyr_up", "mvfg_resolve" };
+    NSError *e = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:MVFG_SOURCE options:nil error:&e];
+    for (int i = 0; i < MV_COUNT; i++) {
+        id<MTLFunction> f = library ? [library newFunctionWithName:@(names[i])] : nil;
+        mvfg_pso[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!mvfg_pso[i]) {
+            fprintf(stderr, "winmac_metal: mvfg shader %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
+            return 0;
+        }
+    }
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    mvfg_sampler = [device newSamplerStateWithDescriptor:sd];
+    if (!mvfg_sampler) return 0;
+    mvfg_ready = 1;
+    return 1;
+}
+
+// A private texture with Metal's own hazard tracking (the passes below rely on it between their dispatches, as MetalVI's do).
+static id<MTLTexture> mvfg_tex(NSUInteger w, NSUInteger h, MTLPixelFormat f, MTLTextureUsage u)
+{
+    if (!w || !h) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = u;
+    return [device newTextureWithDescriptor:d];
+}
+
+// The work textures for motion of `rw` x `rh` and `gens` made pictures of `ow` x `oh` in `fmt`.
+static int mvfg_ensure(NSUInteger rw, NSUInteger rh, NSUInteger ow, NSUInteger oh, MTLPixelFormat fmt, int gens)
+{
+    MTLTextureUsage use = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    if (!mvfg_cut) mvfg_cut = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    if (rw != mvfg_rw || rh != mvfg_rh) {
+        mvfg_rw = mvfg_rh = 0;
+        mvfg_dil = mvfg_tex(rw, rh, MTLPixelFormatRGBA16Float, use);
+        mvfg_keys = [device newBufferWithLength:rw * rh * 4 options:MTLResourceStorageModePrivate];
+        NSUInteger w = rw, h = rh;
+        for (int i = 0; i < MVFG_LEVELS; i++) {
+            if (i) { w = (w + 1) / 2; h = (h + 1) / 2; }
+            mvfg_lvl[i] = mvfg_tex(w, h, MTLPixelFormatRGBA16Float, use);
+            if (!mvfg_lvl[i]) return 0;
+        }
+        if (!mvfg_dil || !mvfg_keys) return 0;
+        mvfg_rw = rw; mvfg_rh = rh;
+    }
+    if (ow != mvfg_ow || oh != mvfg_oh || fmt != mvfg_ofmt) {
+        mvfg_ow = mvfg_oh = 0;
+        for (int i = 0; i < 3; i++) {
+            mvfg_gen[i] = i < gens ? mvfg_tex(ow, oh, fmt, use) : nil;
+            if (i < gens && !mvfg_gen[i]) return 0;
+        }
+        mvfg_ow = ow; mvfg_oh = oh; mvfg_ofmt = fmt;
+    }
+    return mvfg_cut != nil;
+}
+
+static void mvfg_grid(id<MTLComputeCommandEncoder> e, NSUInteger w, NSUInteger h)
+{
+    [e dispatchThreadgroups:MTLSizeMake((w + 15) / 16, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+}
+
+// Encodes the pictures at t = 1/factor .. (factor-1)/factor between `fa` (the frame before) and `fb` (this frame) into
+// mvfg_gen[0 ..], behind the fence: the passes and their order are mvfg.rs's `encode`. `da`, `ma`: the frame before's depth
+// and motion; `db`, `mb`: this frame's. 0 when it cannot.
+static int mvfg_encode(id<MTLCommandBuffer> commands, struct mvfg_consts c, int factor, id<MTLTexture> fa, id<MTLTexture> fb,
+                       id<MTLTexture> da, id<MTLTexture> ma, id<MTLTexture> db, id<MTLTexture> mb)
+{
+    if (!mvfg_pipelines() || !mvfg_ensure(c.rsz[0], c.rsz[1], c.osz[0], c.osz[1], fb.pixelFormat, mvfg_mode() - 1)) return 0;
+    id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
+    [e waitForFence:fence];
+    [e setBytes:&c length:sizeof c atIndex:0];
+    // A cut the title did not flag (most of the picture changed): the passes after give this frame unwarped.
+    [e setComputePipelineState:mvfg_pso[MV_CUT]];
+    [e setBuffer:mvfg_cut offset:0 atIndex:1];
+    [e setTexture:fa atIndex:0];
+    [e setTexture:fb atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    // This frame's motion dilated by the nearest depth.
+    [e setComputePipelineState:mvfg_pso[MV_PREP]];
+    [e setTexture:db atIndex:0];
+    [e setTexture:mb atIndex:1];
+    [e setTexture:mvfg_dil atIndex:2];
+    mvfg_grid(e, c.rsz[0], c.rsz[1]);
+    for (int k = 1; k < factor; k++) {
+        c.t = (float)k / (float)factor;
+        [e setBytes:&c length:sizeof c atIndex:0];
+        [e setComputePipelineState:mvfg_pso[MV_CLEAR]];
+        [e setBuffer:mvfg_keys offset:0 atIndex:1];
+        [e setTexture:mvfg_lvl[0] atIndex:0];
+        mvfg_grid(e, c.rsz[0], c.rsz[1]);
+        // The motion scattered to where it is at t, the nearest winning; then holes filled from a pyramid.
+        [e setComputePipelineState:mvfg_pso[MV_KEYS]];
+        [e setBuffer:mvfg_cut offset:0 atIndex:2];
+        [e setTexture:mvfg_dil atIndex:0];
+        mvfg_grid(e, c.rsz[0], c.rsz[1]);
+        [e setComputePipelineState:mvfg_pso[MV_MOTION]];
+        [e setTexture:mvfg_lvl[0] atIndex:1];
+        mvfg_grid(e, c.rsz[0], c.rsz[1]);
+        [e setComputePipelineState:mvfg_pso[MV_DOWN]];
+        for (int l = 0; l < MVFG_LEVELS - 1; l++) {
+            [e setTexture:mvfg_lvl[l] atIndex:0];
+            [e setTexture:mvfg_lvl[l + 1] atIndex:1];
+            mvfg_grid(e, mvfg_lvl[l + 1].width, mvfg_lvl[l + 1].height);
+        }
+        [e setComputePipelineState:mvfg_pso[MV_UP]];
+        for (int l = MVFG_LEVELS - 2; l >= 0; l--) {
+            [e setTexture:mvfg_lvl[l] atIndex:0];
+            [e setTexture:mvfg_lvl[l + 1] atIndex:1];
+            mvfg_grid(e, mvfg_lvl[l].width, mvfg_lvl[l].height);
+        }
+        [e setComputePipelineState:mvfg_pso[MV_RESOLVE]];
+        [e setTexture:fa atIndex:0];
+        [e setTexture:fb atIndex:1];
+        [e setTexture:db atIndex:2];
+        [e setTexture:mb atIndex:3];
+        [e setTexture:da atIndex:4];
+        [e setTexture:ma atIndex:5];
+        [e setTexture:mvfg_lvl[0] atIndex:6];
+        [e setTexture:mvfg_gen[k - 1] atIndex:7];
+        [e setSamplerState:mvfg_sampler atIndex:0];
+        mvfg_grid(e, c.osz[0], c.osz[1]);
+    }
+    [e updateFence:fence];
+    [e endEncoding];
+    return 1;
+}
+
+// A batch for the worker: event value `seq` marks its pictures drawn; `hold[i]`, the least time the picture before
+// picture i stays on screen (0: at once).
+struct mvfg_job { u64 seq; int count; double hold[4]; };
+static double mvfg_cap = -1.0;
+// Holds on a grid of whole refreshes of `p` seconds (less 4% so the compositor never rounds up a refresh), for a real
+// frame lasting `r` refreshes: cumulative rounding spreads the made frames evenly, and what is left of `r` (the next batch
+// comes when the title's next frame does) is the real frame's. At most 45 ms each (macbox-gdk's ceiling).
+static void mvfg_holds(struct mvfg_job *j, double p, double r)
+{
+    int n = j->count;
+    if (n < 2) return;
+    if (mvfg_cap < 0.0) {
+        const char *e = getenv("WINMAC_FG_MAX_LATENCY_MS");
+        mvfg_cap = e ? atof(e) / 1000.0 : 0.0;
+        if (!(mvfg_cap >= 0.0)) mvfg_cap = 0.0;
+    }
+    int most = (int)(0.045 / p);
+    if (mvfg_cap > 0.0 && (int)(mvfg_cap / p / (n - 1)) < most) most = (int)(mvfg_cap / p / (n - 1));
+    if (most < 1) most = 1;
+    double margin = 0.04 * p;
+    j->hold[0] = p - margin;
+    long at = 0;
+    for (int k = 1; k < n; k++) {
+        long h = lround(k * r / n) - at;
+        if (h < 1) h = 1;
+        if (h > most) h = most;
+        at += h;
+        j->hold[k] = h * p - margin;
+    }
+}
+
+static id<MTLCommandQueue> mvfg_queue;
+static id<MTLSharedEvent> mvfg_event;
+static u64 mvfg_seq;
+static struct mvfg_job mvfg_jobs[MVFG_SLOTS];
+// Each slot's pictures: 0 free, 1 being drawn by present(), 2 waiting for the worker, 3 the worker's. `inflight`: its
+// command buffers not done yet; a slot is taken again only free with none.
+static int mvfg_state[MVFG_SLOTS], mvfg_inflight[MVFG_SLOTS], mvfg_pending = -1;
+static id<MTLTexture> mvfg_staged[MVFG_SLOTS][4];
+static pthread_mutex_t mvfg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mvfg_cond = PTHREAD_COND_INITIALIZER;
+static _Atomic u64 mvfg_skipped, mvfg_gpu_ns;
+static u64 mvfg_jobs_n, mvfg_made_n, mvfg_dropped, mvfg_said;
+
+static void mvfg_use(int s, int d)
+{
+    pthread_mutex_lock(&mvfg_lock);
+    mvfg_inflight[s] += d;
+    if (d < 0) pthread_cond_broadcast(&mvfg_cond);
+    pthread_mutex_unlock(&mvfg_lock);
+}
+
+static int mvfg_take(void)
+{
+    pthread_mutex_lock(&mvfg_lock);
+    for (;;) {
+        for (int s = 0; s < MVFG_SLOTS; s++)
+            if (!mvfg_state[s] && !mvfg_inflight[s]) {
+                mvfg_state[s] = 1;
+                pthread_mutex_unlock(&mvfg_lock);
+                return s;
+            }
+        pthread_cond_wait(&mvfg_cond, &mvfg_lock);
+    }
+}
+
+// Hands slot `s` to the worker (`job`), or gives it back (NULL). A batch still waiting is dropped for the newer one.
+static void mvfg_post(int s, const struct mvfg_job *job)
+{
+    pthread_mutex_lock(&mvfg_lock);
+    if (job) {
+        if (mvfg_pending >= 0) { mvfg_state[mvfg_pending] = 0; mvfg_dropped++; }
+        mvfg_jobs[s] = *job;
+        mvfg_state[s] = 2;
+        mvfg_pending = s;
+    } else {
+        mvfg_state[s] = 0;
+    }
+    pthread_cond_broadcast(&mvfg_cond);
+    pthread_mutex_unlock(&mvfg_lock);
+}
+
+// On the worker: picture `i` of slot `s` to a drawable, once event `seq` says it is drawn.
+static void mvfg_show(int s, int i, u64 seq, double hold)
+{
+    id<MTLTexture> src = mvfg_staged[s][i];
+    id<CAMetalDrawable> drawable = src ? [layer nextDrawable] : nil;
+    if (!drawable) return;
+    id<MTLTexture> target = drawable.texture;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> commands = [mvfg_queue commandBuffer];
+    [commands encodeWaitForEvent:mvfg_event value:seq];
+    id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+    int same = target.width == src.width && target.height == src.height;
+    [e setRenderPipelineState:(same || !present_linear_pipeline) ? present_pipeline : present_linear_pipeline];
+    [e setFragmentTexture:src atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    mvfg_use(s, 1);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusError) {
+            static _Atomic u64 said;
+            if (atomic_fetch_add(&said, 1) < 4)
+                fprintf(stderr, "winmac_metal: mvfg show command buffer failed: code %ld, %s\n",
+                        (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+        }
+        mvfg_use(s, -1);
+    }];
+    if (hold > 0.0) [commands presentDrawable:drawable afterMinimumDuration:hold];
+    else [commands presentDrawable:drawable];
+    [commands commit];
+}
+
+// The worker: one batch at a time. With a newer batch already waiting, the made frames left are skipped and the real one
+// goes at once, so a late batch never stacks latency on the next.
+static void *mvfg_worker(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("winmac-mvfg-present");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) {
+        @autoreleasepool {
+            pthread_mutex_lock(&mvfg_lock);
+            while (mvfg_pending < 0) pthread_cond_wait(&mvfg_cond, &mvfg_lock);
+            int s = mvfg_pending;
+            mvfg_pending = -1;
+            mvfg_state[s] = 3;
+            struct mvfg_job job = mvfg_jobs[s];
+            pthread_mutex_unlock(&mvfg_lock);
+            for (int i = 0; i < job.count; i++) {
+                double hold = job.hold[i];
+                if (i < job.count - 1) {
+                    pthread_mutex_lock(&mvfg_lock);
+                    int newer = mvfg_pending >= 0;
+                    pthread_mutex_unlock(&mvfg_lock);
+                    if (newer) {
+                        atomic_fetch_add(&mvfg_skipped, (u64)(job.count - 1 - i));
+                        i = job.count - 1;
+                        hold = 0.0;
+                    }
+                }
+                mvfg_show(s, i, job.seq, hold);
+            }
+            pthread_mutex_lock(&mvfg_lock);
+            mvfg_state[s] = 0;
+            pthread_cond_broadcast(&mvfg_cond);
+            pthread_mutex_unlock(&mvfg_lock);
+        }
+    }
+    return NULL;
+}
+
+static int mvfg_start(void)
+{
+    static int started;
+    if (started) return started > 0;
+    started = -1;
+    mvfg_queue = [device newCommandQueue];
+    mvfg_event = [device newSharedEvent];
+    pthread_t th;
+    if (!make_present_pipeline() || !mvfg_queue || !mvfg_event || pthread_create(&th, NULL, mvfg_worker, NULL)) {
+        fprintf(stderr, "winmac_metal: mvfg present worker failed to start; presenting as before\n");
+        return 0;
+    }
+    pthread_detach(th);
+    started = 1;
+    return 1;
+}
+
+// Draws `plane` (nil: the clear colour of the frame) with the title's overlay, the counter and the panels into `dst`, as
+// present() draws a drawable. `real`: the title's own frame (the counter counts it; a made one shows the last real one's).
+static void mvfg_compose(id<MTLCommandBuffer> commands, id<MTLTexture> plane, id<MTLTexture> dst, struct present_args *a, int real)
+{
+    id<MTLRenderPipelineState> pipeline = plane ? make_present_pipeline() : nil;
+    int filter = pipeline ? present_filter() : 0;
+    id<MTLTexture> scaled = (filter == 2 && pipeline) ? fx_prepare(plane, dst) : nil;
+    if (scaled) {
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        [blit waitForFence:fence];
+        [blit copyFromTexture:plane toTexture:fx_in];
+        [blit endEncoding];
+        fx_scaler.colorTexture = fx_in;
+        fx_scaler.outputTexture = fx_out;
+        fx_scaler.inputContentWidth = fx_iw; fx_scaler.inputContentHeight = fx_ih;
+        [fx_scaler encodeToCommandBuffer:commands];
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = dst;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (pipeline) {
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    } else {
+        double f = (double)(a->frame % 240) / 240.0;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1 + 0.5 * f, 0.25, 0.6 - 0.5 * f, 1.0);
+    }
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
+    if (pipeline) {
+        [encoder setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
+        [encoder setFragmentTexture:scaled ?: plane atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        if (a->overlay && overlay_pipeline) {
+            [encoder setRenderPipelineState:overlay_pipeline];
+            [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+    }
+    if (fps_overlay_enabled() && fps_hud_pipeline && (real || fg_hud_saved)) {
+        struct fps_hud_uniform hud = fg_hud_last;
+        if (real) {
+            fill_fps_hud(&hud, (float)dst.width, (float)dst.height, mfx_fg_enabled && mfx_fg_ok);
+            fg_hud_last = hud; fg_hud_saved = 1;
+        }
+        [encoder setRenderPipelineState:fps_hud_pipeline];
+        [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+        [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
+    draw_panels(encoder, dst);
+    [encoder updateFence:fence afterStages:MTLRenderStageFragment];
+    [encoder endEncoding];
+}
+
+// The frame before: its picture is fg_prev_color; its depth and motion these, swapped with the snapshot's every frame.
+static int mvfg_hist;
+static id<MTLTexture> mvfg_da, mvfg_ma;
+static u64 mvfg_da_w, mvfg_da_h, mvfg_da_fmt, mvfg_da_use, mvfg_ma_w, mvfg_ma_h, mvfg_ma_fmt, mvfg_ma_use;
+static float mvfg_a_vs[2], mvfg_a_fov;
+#define MVFG_SWAP(x, y) do { __typeof__(x) t_ = (x); (x) = (y); (y) = t_; } while (0)
+
+static float mvfg_plane(float v)
+{
+    return (isnan(v) || v <= 1e-4f) ? 0.0f : (!isfinite(v) || v > 100000.0f) ? 100000.0f : v;
+}
+
+// Under the submit lock, with this frame's snapshot: keeps `src` as the next frame's frame before and, when this frame
+// follows the one before with the same camera, makes `n` - 1 pictures between them. Returns how many it made.
+static int mvfg_generate(id<MTLCommandBuffer> commands, id<MTLTexture> src, double dt, int n)
+{
+    NSUInteger ow = src.width, oh = src.height;
+    id<MTLTexture> cur = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
+                                                ow, oh, src.pixelFormat, MTLTextureUsageShaderRead, nil);
+    if (!cur || fg_motion_snap.width != fg_depth_r32f.width || fg_motion_snap.height != fg_depth_r32f.height) {
+        mvfg_hist = 0;
+        return 0;
+    }
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+    os_unfair_lock_unlock(&residency_lock);
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit waitForFence:fence];
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ow, oh, 1)
+                toTexture:cur destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit updateFence:fence];
+    [blit endEncoding];
+    float vs[2] = { fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx, fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy };
+    float fov = fg_snap_fov;
+    // MetalVI's cut rules: a reset, the field of view moving more than 0.12 radian (6.875 degrees here), more than 0.35 s
+    // between the two; and the two pictures of one size and format.
+    int cont = mvfg_hist && !fg_snap_reset && dt <= 0.35
+        && (!isfinite(fov) || !isfinite(mvfg_a_fov) || fabsf(fov - mvfg_a_fov) <= 6.875f)
+        && fg_prev_color && fg_prev_w == ow && fg_prev_h == oh && fg_prev_fmt == (u64)src.pixelFormat
+        && mvfg_da && mvfg_ma && mvfg_ma.width == mvfg_da.width && mvfg_ma.height == mvfg_da.height;
+    int made = 0;
+    if (cont && n > 1) {
+        // mvfg.rs's planes: finite, 0.01 <= near < far <= 100000 (reversed depth often brings FLT_MAX or infinity).
+        float lo = mvfg_plane(fg_snap_near), hi = mvfg_plane(fg_snap_far), nearp, farp;
+        if (lo > 0.0f && hi > 0.0f) {
+            if (lo > hi) { float t = lo; lo = hi; hi = t; }
+            nearp = fminf(fmaxf(lo, 0.01f), 100.0f);
+            farp = fminf(fmaxf(hi, nearp + 1.0f), 100000.0f);
+        } else if (lo > 0.0f || hi > 0.0f) {
+            nearp = fminf(fmaxf(lo > 0.0f ? lo : hi, 0.01f), 100.0f);
+            farp = fminf(fmaxf(nearp * 10000.0f, nearp + 1.0f), 100000.0f);
+        } else {
+            nearp = 0.1f; farp = 10000.0f;
+        }
+        struct mvfg_consts c = {
+            { (uint32_t)fg_depth_r32f.width, (uint32_t)fg_depth_r32f.height },
+            { (uint32_t)mvfg_da.width, (uint32_t)mvfg_da.height },
+            { (uint32_t)ow, (uint32_t)oh },
+            { vs[0], vs[1] }, { mvfg_a_vs[0], mvfg_a_vs[1] },
+            0.5f, (fg_snap_depth_rev ? 1u : 0u) | 512u /* F_NOTEXT */, nearp, farp,
+        };
+        if (mvfg_encode(commands, c, n, fg_prev_color, cur, mvfg_da, mvfg_ma, fg_depth_r32f, fg_motion_snap)) made = n - 1;
+        if (made && !mvfg_said++)
+            fprintf(stderr, "winmac_metal: mvfg %dx active (picture %lux%lu fmt %lu, depth/motion %lux%lu, mv scale %.2f,%.2f, "
+                            "near %.3f far %.1f fov %.1f, depth %s, %d Hz)\n",
+                    n, (unsigned long)ow, (unsigned long)oh, (unsigned long)src.pixelFormat,
+                    (unsigned long)c.rsz[0], (unsigned long)c.rsz[1], vs[0], vs[1], nearp, farp, fov,
+                    fg_snap_depth_rev ? "reversed" : "forward", atomic_load(&mvfg_hz));
+    }
+    MVFG_SWAP(fg_prev_color, fg_curr_color); MVFG_SWAP(fg_prev_w, fg_curr_w); MVFG_SWAP(fg_prev_h, fg_curr_h);
+    MVFG_SWAP(fg_prev_fmt, fg_curr_fmt); MVFG_SWAP(fg_prev_usage, fg_curr_usage);
+    MVFG_SWAP(fg_depth_r32f, mvfg_da); MVFG_SWAP(fg_depth_w, mvfg_da_w); MVFG_SWAP(fg_depth_h, mvfg_da_h);
+    MVFG_SWAP(fg_depth_fmt, mvfg_da_fmt); MVFG_SWAP(fg_depth_usage, mvfg_da_use);
+    MVFG_SWAP(fg_motion_snap, mvfg_ma); MVFG_SWAP(fg_mv_w, mvfg_ma_w); MVFG_SWAP(fg_mv_h, mvfg_ma_h);
+    MVFG_SWAP(fg_mv_fmt, mvfg_ma_fmt); MVFG_SWAP(fg_mv_usage, mvfg_ma_use);
+    mvfg_a_vs[0] = vs[0]; mvfg_a_vs[1] = vs[1]; mvfg_a_fov = fov;
+    mvfg_hist = 1;
+    return made;
+}
+
+static u64 mvfg_last_ns;
+static double mvfg_base = 1.0 / 30.0;
+
+// present() for WINMAC_FG_MODE: the batch (made frames, then the real one) drawn into slot textures at the drawable's size,
+// committed, and handed to the worker. The title waits only for a free slot.
+static void present_mvfg(struct present_args *a, u64 start, u64 asked)
+{
+    u64 now = now_ns();
+    double dt = mvfg_last_ns ? (double)(now - mvfg_last_ns) * 1e-9 : 1.0;
+    mvfg_last_ns = now;
+    if (dt >= 0.004 && dt <= 0.35) mvfg_base += (dt - mvfg_base) * 0.1;
+    int hz = atomic_load_explicit(&mvfg_hz, memory_order_relaxed);
+    double p = 1.0 / (hz >= 20 ? hz : 60);
+    // Refreshes a real frame lasts (4% short, so a batch never outlasts the title's frame); no more frames than refreshes.
+    double r = 0.96 * mvfg_base / p;
+    int n = mfx_fg_enabled ? mvfg_mode() : 1;
+    if (n > (int)r) n = r >= 1.0 ? (int)r : 1;
+    int s = mvfg_take();
+    a->waited_ns = now_ns() - asked;
+    CGSize size = layer.drawableSize;
+    NSUInteger dw = (NSUInteger)size.width, dh = (NSUInteger)size.height;
+    for (int i = 0; i < n; i++) {
+        id<MTLTexture> t = mvfg_staged[s][i];
+        if (!t || t.width != dw || t.height != dh)
+            mvfg_staged[s][i] = t = mvfg_tex(dw, dh, MTLPixelFormatBGRA8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (t) continue;
+        if (!i) {
+            mvfg_post(s, NULL);
+            a->cpu_ns = now_ns() - start;
+            return;
+        }
+        n = i;
+    }
+    pthread_mutex_lock(&submit_lock);
+    id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+    fg_snap_w = 0;
+    fg_snap_h = 0;
+    MTLPixelFormat f = src.pixelFormat;
+    int made = 0;
+    if (mfx_fg_enabled && has_snap && src && fg_depth_r32f && fg_motion_snap
+        && (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGB10A2Unorm))
+        made = mvfg_generate(commands, src, dt, n);
+    else
+        mvfg_hist = 0;
+    for (int i = 0; i <= made; i++) {
+        mvfg_compose(commands, i < made ? mvfg_gen[i] : src, mvfg_staged[s][i], a, i == made);
+        if (i < made) fg_note_shown();
+    }
+    int lv_frame = frame_levels_on() && src;
+    if (lv_frame) frame_levels(commands, src);
+    struct mvfg_job job = { ++mvfg_seq, made + 1, { 0.0 } };
+    u64 seq = job.seq;
+    u64 llseq = ll_mode() ? ++ll_seq : 0;
+    [commands encodeSignalEvent:mvfg_event value:seq];
+    mvfg_use(s, 1);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (llseq) ll_finished(llseq);
+        if (done.status == MTLCommandBufferStatusError) {
+            // Its signal may never come: free the worker's wait.
+            if (mvfg_event.signaledValue < seq) mvfg_event.signaledValue = seq;
+            static _Atomic u64 said;
+            if (atomic_fetch_add(&said, 1) < 4)
+                fprintf(stderr, "winmac_metal: mvfg present command buffer failed: code %ld, %s\n",
+                        (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+        } else if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime
+                   && done.GPUEndTime - done.GPUStartTime < 60.0) {
+            u64 ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
+            atomic_fetch_add(&mvfg_gpu_ns, ns);
+            if (made && gpu_word) atomic_fetch_add(gpu_word, ns);
+        }
+        mvfg_use(s, -1);
+    }];
+    [commands commit];
+    if (lv_frame) cap_present(lv_next - 1);
+    pthread_mutex_unlock(&submit_lock);
+    mvfg_holds(&job, p, r);
+    mvfg_post(s, &job);
+    mvfg_made_n += made;
+    if (++mvfg_jobs_n % 600 == 0)
+        fprintf(stderr, "winmac_metal: mvfg %llu batches, %llu made, %llu skipped, %llu dropped; real %.1f ms, holds %.1f %.1f %.1f ms, "
+                        "%d Hz, gpu %.2f ms a batch\n",
+                (unsigned long long)mvfg_jobs_n, (unsigned long long)mvfg_made_n, (unsigned long long)atomic_load(&mvfg_skipped),
+                (unsigned long long)mvfg_dropped, mvfg_base * 1e3, job.hold[0] * 1e3, job.hold[1] * 1e3, job.hold[2] * 1e3,
+                hz, atomic_exchange(&mvfg_gpu_ns, 0) / 600.0 / 1e6);
+    // After the batch is handed over, so the hold never delays its presentation.
+    if (llseq) ll_hold(llseq);
+    a->width = dw;
+    a->height = dh;
+    a->cpu_ns = now_ns() - start;
+    a->ok = 1;
+}
 static NTSTATUS present(void *p)
 {
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -2151,6 +3445,10 @@ static NTSTATUS present(void *p)
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
+        if (mvfg_mode() && mfx_fg_ok && mvfg_start()) {
+            present_mvfg(a, start, asked);
+            return 0;
+        }
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
@@ -2453,7 +3751,9 @@ static NTSTATUS present(void *p)
         [encoder endEncoding];
         int lv_frame = frame_levels_on() && pipeline && plane;
         if (lv_frame) frame_levels(commands, plane);
+        u64 llseq = ll_mode() ? ++ll_seq : 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (llseq) ll_finished(llseq);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -2467,6 +3767,7 @@ static NTSTATUS present(void *p)
         [commands commit];
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
+        if (llseq) ll_hold(llseq);
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
@@ -5767,7 +7068,8 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sx : smv_sx,
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
-                                    fg_clean() ? 1u : 0u,
+                                    // MVFG dilates the title's motion itself.
+                                    (fg_clean() && !mvfg_mode()) ? 1u : 0u,
                                 };
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
