@@ -1965,4 +1965,51 @@ mod tests {
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
     }
+
+    #[test]
+    fn select_sharing_bitcast_operand_is_not_corrupted() {
+        // Regression pattern from VODKA #222 (6a17862db2c70793): nested selects
+        // sharing a bitcast operand must keep exact output under ALL passes.
+        let Kit {
+            mut m,
+            b: entry,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let zero_i = m.i32(0);
+        let one_i = m.i32(1);
+        let two_i = m.i32(2);
+        let add_f = m.f32(1.5f32.to_bits());
+
+        let cond_src = m.call(entry, reads, vec![zero_i, zero_i]);
+        let new_val = m.call(entry, reads, vec![one_i, one_i]);
+        let old_val = m.call(entry, reads, vec![two_i, two_i]);
+        let cond = m.cmp(entry, pred::NE, cond_src, zero_i);
+
+        let sel1_i = m.select(entry, cond, new_val, old_val);
+        let v_f = m.cast(entry, Cast::Bitcast, sel1_i, f32t);
+        let updated_f = m.bin(entry, Bin::Add, v_f, add_f);
+        let mid_f = m.select(entry, cond, updated_f, v_f);
+        let mid_i = m.cast(entry, Cast::Bitcast, mid_f, i32t);
+        let outer_i = m.select(entry, cond, mid_i, zero_i);
+        m.call(entry, writes, vec![outer_i, zero_i]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [
+            [0u32, 2.0f32.to_bits(), 100.0f32.to_bits()],
+            [1u32, 2.0f32.to_bits(), 100.0f32.to_bits()],
+            [1u32, 0.25f32.to_bits(), 50.0f32.to_bits()],
+        ];
+        let expected: Vec<_> = cases.iter().map(|c| run(&m, c)).collect();
+
+        m.optimise(ALL);
+
+        for (case, want) in cases.iter().zip(expected) {
+            assert_eq!(run(&m, case), want);
+        }
+        m.write();
+    }
 }

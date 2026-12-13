@@ -12,7 +12,7 @@ The switches were tuned on a 16 GB MacBook Pro M5 with a 120 Hz display.
   - Telemetry & clean exit: host `phys_footprint` / `vm.swapusage` / macOS memory-pressure logging, CPU frame time and accurate `>=50 ms` hitch counting, `SIGTERM` / exit Metal binary archive and pipeline list flush.
   - Stability: `WINMAC_PREWARM_SCREEN=1`, `WINMAC_PIPELINE_WORKERS=<n>`, `WINMAC_FENCE_REF=1`, `WINMAC_GPU_WATCHDOG_S=<sec>`.
   - UMA 16 GB memory: `WINMAC_PAGER_STEP_MB=4|8|16|32`, `WINMAC_PAGER_REAP_MS=<ms>`, `WINMAC_METAL_SEG_HEAPS=1`, `WINMAC_METAL_BUF_HEAP_MB=<16..256>`, `WINMAC_METAL_PRESSURE_GOV=1`.
-  - Fidelity & GPU/CPU trim: `WINMAC_MIP_STORE_FALLBACK=1`, `WINMAC_FRAME_SPIN_US=<0..4000>`, `WINMAC_XMA_CURSOR=1`, and opt-out post-processing strips `WINMAC_HEAT_HAZE=0`, `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`, `WINMAC_DARK_EDGES=0`.
+  - Fidelity & GPU/CPU trim: `WINMAC_MIP_STORE_FALLBACK=1`, `WINMAC_RENDER_SCALE=<0.50..1.0|performance|balanced|quality>`, `WINMAC_FRAME_SPIN_US=<0..4000>`, `WINMAC_XMA_CURSOR=1`, and opt-out post-processing toggles `WINMAC_HEAT_HAZE=0`, `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`, `WINMAC_AIM_VIGNETTE=0`, `WINMAC_DARK_EDGES=0`.
 
 ## Build and run
 
