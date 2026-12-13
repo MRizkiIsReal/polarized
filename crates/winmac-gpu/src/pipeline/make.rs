@@ -275,6 +275,7 @@ fn compute_budget_override() -> Option<u64> {
 }
 
 /// A frame's wait budget for a pipeline that is no screen pass.
+#[cfg(test)]
 fn live_budget(on: bool, graphics: bool, frame: u64, first_frame: bool, waiting: u64, override_ms: Option<u64>) -> Duration {
     live_budget_with_async(on, false, graphics, frame, first_frame, waiting, override_ms)
 }
