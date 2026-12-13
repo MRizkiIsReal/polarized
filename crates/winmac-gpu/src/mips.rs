@@ -215,6 +215,11 @@ pub struct Content {
     pub index: u32,
 }
 
+/// What identifies a title texture across mip handles (`mipcard::Entry::ident`).
+fn ident_of(path: u32, index: u32) -> u64 {
+    (u64::from(path) << 32 | u64::from(index)) | (1 << 63)
+}
+
 /// What names a mip handle's texture: its content and the first title level
 /// it holds (module comment, "Kept textures").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -546,7 +551,7 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
         }
     };
     // mac: which texture the levels are, for a slot that showed another level set of it (`mipcard`, `ident`).
-    let ident = record.range.content.map_or(0, |c| (u64::from(c.path) << 32 | u64::from(c.index)) | 1 << 63);
+    let ident = record.range.content.map_or(0, |c| ident_of(c.path, c.index));
     let slot = &mut m.slots[index as usize];
     slot.record = Some(record);
     let handle = handle_of(index, slot.generation);
@@ -1445,6 +1450,9 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    /// Secondary index from texture `ident` to names stored in `by_name`, for
+    /// `WINMAC_MIP_STORE_FALLBACK=1` kept-texture stand-ins on null handles.
+    by_ident: HashMap<u64, Vec<Name>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1503,7 +1511,36 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let names = self.by_ident.entry(ident_of(name.path, name.index)).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
         true
+    }
+
+    fn unindex_ident(&mut self, name: Name) {
+        let ident = ident_of(name.path, name.index);
+        if let Some(names) = self.by_ident.get_mut(&ident) {
+            names.retain(|n| *n != name);
+            if names.is_empty() {
+                self.by_ident.remove(&ident);
+            }
+        }
+    }
+
+    /// Finest kept (`users == 0`, already uploaded on the GPU) texture in the
+    /// store sharing `ident` (`WINMAC_MIP_STORE_FALLBACK`).
+    #[allow(dead_code)]
+    fn kept_for_ident(&self, ident: u64) -> Option<Arc<Hosted>> {
+        let names = self.by_ident.get(&ident)?;
+        names
+            .iter()
+            .filter_map(|name| {
+                let s = self.by_name.get(name)?;
+                (s.users == 0 && !s.hosted.unmade()).then_some((name.first, &s.hosted))
+            })
+            .min_by_key(|&(first, _)| first)
+            .map(|(_, h)| h.clone())
     }
 
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
@@ -1517,6 +1554,7 @@ impl Store {
         }
         let Some(bytes) = s.hosted.bytes() else {
             self.by_name.remove(&name);
+            self.unindex_ident(name);
             return;
         };
         self.tick += 1;
@@ -1569,6 +1607,7 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
+        self.unindex_ident(name);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         let _ = frame;
         add(DROPPED, 1);
@@ -1596,6 +1635,21 @@ fn kept_limit_for_pressure(target: u64, cap: Option<u64>, pressure: u64, over_ta
     } else {
         base
     }
+}
+
+/// Returns a kept GPU texture sharing `ident` (another level set of the same
+/// texture already uploaded and kept in [`Store`]), without touching `mipcard`'s
+/// registry lock (`WINMAC_MIP_STORE_FALLBACK=1`).
+#[cfg(windows)]
+pub(crate) fn fallback_for_ident(ident: u64) -> Option<Arc<crate::metal::texture::MetalTexture>> {
+    if ident == 0 {
+        return None;
+    }
+    let hosted = {
+        let guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.store.kept_for_ident(ident)?
+    };
+    hosted.texture().cloned()
 }
 
 /// Non-blocking trim of kept mip textures requested by the pressure-aware

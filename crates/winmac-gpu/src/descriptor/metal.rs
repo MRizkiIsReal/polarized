@@ -2066,7 +2066,13 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 // its texture changes ([`remake_mip`]).
                 meta.mip = address;
                 let words: Option<&[u32; 10]> = desc[..10].try_into().ok();
-                let (shown, ident, stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on());
+                let (mut shown, ident, mut stood) = crate::metal::mipcard::shown_and_ident(address, mip_keep_on());
+                if shown.is_none() && ident != 0 && mip_store_fallback_on() {
+                    if let Some(kept) = crate::mips::fallback_for_ident(ident) {
+                        shown = Some(kept);
+                        stood = true;
+                    }
+                }
                 meta.mip_ident = ident;
                 if stood {
                     MIP_STOOD_IN.fetch_add(1, Ordering::Relaxed);
@@ -2402,6 +2408,21 @@ pub(crate) fn make_kinds_log(frames: f64) {
         r[3],
         r[4]
     );
+}
+
+/// mac: `WINMAC_MIP_STORE_FALLBACK=1` (off unless set): when a new mip handle
+/// has no texture yet and no other live handle of the same texture exists in
+/// `mipcard::BY_IDENT`, fall back to a kept complete level set of the same
+/// texture in `crate::mips::Store` instead of binding a null (black) view.
+fn mip_store_fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_MIP_STORE_FALLBACK");
+        if on {
+            tracing::info!("WINMAC_MIP_STORE_FALLBACK=1: null mip views fall back to kept textures of the same ident");
+        }
+        on
+    })
 }
 
 /// mac: `WINMAC_METAL_MIP_KEEP` (on; `0` off): see `write_view_in_stripe`.
