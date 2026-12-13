@@ -460,12 +460,49 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
-/// mac: what is committed and wrapped at once, in bytes and in pages.
+/// mac: default size committed and wrapped at once, in bytes and in pages.
 const STEP: usize = 32 << 20;
-const STEP_PAGES: u32 = (STEP / PAGE) as u32;
+/// mac: `WINMAC_PAGER_STEP_MB=<4|8|16|32>` (default 32): smaller arena steps
+/// reduce fragmentation slack on 16 GB unified-memory Macs so freed regions
+/// empty out and decommit back to macOS.
+fn parse_step_mb(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(mb @ (4 | 8 | 16 | 32)) => mb << 20,
+        _ => STEP,
+    }
+}
+fn step_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_step_mb(std::env::var("WINMAC_PAGER_STEP_MB").ok().as_deref());
+        if bytes != STEP {
+            tracing::info!(step_mb = bytes >> 20, "WINMAC_PAGER_STEP_MB: pager arena step size overridden");
+        }
+        bytes
+    })
+}
+fn step_pages() -> u32 {
+    (step_bytes() / PAGE) as u32
+}
 /// mac: how long a step stands with no page handed out before it goes back
-/// to the system ([`tick`]).
+/// to the system ([`tick`]); `WINMAC_PAGER_REAP_MS` overrides (default 2000 ms).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+fn idle_duration() -> std::time::Duration {
+    static DUR: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *DUR.get_or_init(|| {
+        let ms = std::env::var("WINMAC_PAGER_REAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.clamp(100, 10_000));
+        match ms {
+            Some(ms) => {
+                tracing::info!(reap_ms = ms, "WINMAC_PAGER_REAP_MS: pager arena idle reap interval overridden");
+                std::time::Duration::from_millis(ms)
+            }
+            None => IDLE,
+        }
+    })
+}
 
 /// mac: a step of the arena: its pages handed out (or resting), whether it
 /// is committed, and since when it has had none handed out.
@@ -531,14 +568,15 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 impl State {
     fn new(base: usize, pages: u32) -> State {
+        let sp = step_pages();
         // The halves meet on a step's edge.
-        let half = (pages / 2) / STEP_PAGES * STEP_PAGES;
+        let half = (pages / 2) / sp * sp;
         State {
             base,
             pages,
             half,
             buddy: [Buddy::new(half), Buddy::new(pages - half)],
-            steps: vec![Step::default(); pages.div_ceil(STEP_PAGES) as usize],
+            steps: vec![Step::default(); pages.div_ceil(sp) as usize],
             committer: commit_step,
             decommitter: decommit_step,
             blocks: BTreeMap::new(),
@@ -621,17 +659,19 @@ impl State {
 
     /// The steps `pages` pages from `page` lie in, with the pages of each.
     fn steps_of(page: u32, pages: u32) -> impl Iterator<Item = (usize, u32)> {
+        let sp = step_pages();
         let end = page + pages;
-        (page / STEP_PAGES..end.div_ceil(STEP_PAGES)).map(move |s| {
-            let (from, to) = ((s * STEP_PAGES).max(page), ((s + 1) * STEP_PAGES).min(end));
+        (page / sp..end.div_ceil(sp)).map(move |s| {
+            let (from, to) = ((s * sp).max(page), ((s + 1) * sp).min(end));
             (s as usize, to - from)
         })
     }
 
     /// A step's range in the arena.
     fn step_range(&self, step: usize) -> (usize, usize) {
-        let from = step * STEP;
-        (self.base + from, STEP.min(self.pages as usize * PAGE - from))
+        let sb = step_bytes();
+        let from = step * sb;
+        (self.base + from, sb.min(self.pages as usize * PAGE - from))
     }
 
     /// Counts `pages` pages from `page`, which a hand-out takes from the
@@ -639,12 +679,13 @@ impl State {
     /// not (mac: not the pages themselves); false if the host
     /// refused, and then nothing is counted.
     fn commit(&mut self, page: u32, pages: u32) -> bool {
+        let sp = step_pages();
         for (step, _) in Self::steps_of(page, pages) {
             if self.steps[step].committed {
                 continue;
             }
             let (at, len) = self.step_range(step);
-            if !(self.committer)(at, len, step as u32 * STEP_PAGES >= self.half) {
+            if !(self.committer)(at, len, step as u32 * sp >= self.half) {
                 return false;
             }
             self.steps[step].committed = true;
@@ -1286,10 +1327,11 @@ pub(crate) fn line(frames: f64) {
     }
     // Not waited for: the thread that gives steps back holds the lock while it waits for the GPU.
     let Ok(g) = STATE.try_lock() else { return };
+    let sp = step_pages();
     let (counted, resting, steps) = g.as_ref().map_or((0, 0, [0usize; 5]), |s| {
         let mut steps = [0usize; 5];
         for (i, step) in s.steps.iter().enumerate() {
-            let gpu = usize::from(i as u32 * STEP_PAGES >= s.half);
+            let gpu = usize::from(i as u32 * sp >= s.half);
             if step.committed {
                 steps[gpu] += 1;
                 if step.live == 0 {
@@ -1310,7 +1352,7 @@ pub(crate) fn line(frames: f64) {
          blocks, {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made \
          small pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}, {:.1} asks whether a read writes a block); now in use {:.1} MB by its \
-         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of 32 MiB \
+         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of {} MiB \
          committed now: {} of the CPU's half ({} of them empty, {} resident because GPU work was handed them), {} of the \
          GPU's half ({} empty), {:.0} MB in all; \
          since the last line {} steps committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
@@ -1336,6 +1378,7 @@ pub(crate) fn line(frames: f64) {
         mb(counted),
         mb(used),
         mb(budget),
+        step_bytes() >> 20,
         steps[0],
         steps[2],
         steps[4],
@@ -1350,11 +1393,11 @@ pub(crate) fn line(frames: f64) {
 }
 
 /// mac: by step's edge, the hand-outs standing now whose committed pages
-/// lie across it (blocks of over 32 MiB): with none, nothing the title was
+/// lie across it: with none, nothing the title was
 /// handed lies across that edge ([`within_step`]).
 static CROSSING: [AtomicU32; EDGES] = [const { AtomicU32::new(0) }; EDGES];
-/// The steps' edges there are counts for: an arena of 64 GiB.
-const EDGES: usize = 2048;
+/// The steps' edges there are counts for: covers 16 GiB even at 4 MiB steps.
+const EDGES: usize = 4096;
 
 /// The edges (by the step that begins at each) that `pages` pages from
 /// `page` lie across.
@@ -1362,7 +1405,8 @@ fn edges_across(page: u32, pages: u32) -> std::ops::Range<usize> {
     if pages == 0 {
         return 0..0;
     }
-    (page / STEP_PAGES + 1) as usize..((page + pages - 1) / STEP_PAGES + 1) as usize
+    let sp = step_pages();
+    (page / sp + 1) as usize..((page + pages - 1) / sp + 1) as usize
 }
 
 /// mac: the window `[lo, hi)` the Metal backend would look for wraps in
@@ -1384,10 +1428,11 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     if size == 0 || at < base || at - base >= size {
         return (lo, hi);
     }
-    let step = (at - base) / STEP;
+    let sb = step_bytes();
+    let step = (at - base) / sb;
     let clean = |edge: usize| CROSSING.get(edge).is_some_and(|c| c.load(Relaxed) == 0);
-    let from = base + step * STEP;
-    (if clean(step) { lo.max(from) } else { lo }, if clean(step + 1) { hi.min(from + STEP) } else { hi })
+    let from = base + step * sb;
+    (if clean(step) { lo.max(from) } else { lo }, if clean(step + 1) { hi.min(from + sb) } else { hi })
 }
 
 /// mac (diagnostics): the Metal backend makes a buffer over the run of
@@ -1396,7 +1441,7 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
 /// the first 48 are said, with what the allocator handed out there.
 pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
     static SAID: AtomicUsize = AtomicUsize::new(0);
-    if ARENA[1].load(Relaxed) == 0 || run < STEP || SAID.fetch_add(1, Relaxed) >= 48 {
+    if ARENA[1].load(Relaxed) == 0 || run < step_bytes() || SAID.fetch_add(1, Relaxed) >= 48 {
         return;
     }
     if !in_arena(at, 1) {
@@ -1444,20 +1489,33 @@ pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
 /// takes no lock.
 static IDLE_STEPS: AtomicUsize = AtomicUsize::new(0);
 
+/// mac: asks the reaper thread to release all idle steps immediately (used
+/// under macOS memory pressure without blocking the presenting thread).
+static FORCE_REAP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_reap_now() {
+    if IDLE_STEPS.load(Relaxed) != 0 {
+        FORCE_REAP.store(true, Relaxed);
+    }
+}
+
 /// mac: the thread that gives steps back: twice a second, the steps that
-/// have stood empty for [`IDLE`] go back to the system. A thread of its own,
-/// under no lock of the title's: the unwrap waits for the GPU's work that
-/// names the step, and on the presenting thread that wait never ended (the
-/// work it waited for is submitted by that thread). The allocator's lock is
-/// held meanwhile, so a hand-out waits for it; the frame line does not
-/// ([`line`]).
+/// have stood empty for [`idle_duration`] (or immediately on [`request_reap_now`])
+/// go back to the system.
 fn reaper() {
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(250));
         if IDLE_STEPS.load(Relaxed) == 0 {
+            FORCE_REAP.store(false, Relaxed);
             continue;
         }
-        let Some(before) = std::time::Instant::now().checked_sub(IDLE) else { continue };
+        let now = std::time::Instant::now();
+        let before = if FORCE_REAP.swap(false, Relaxed) {
+            now
+        } else {
+            let Some(b) = now.checked_sub(idle_duration()) else { continue };
+            b
+        };
         let started = std::time::Instant::now();
         let gone = state().as_mut().map_or(0, |s| s.reap(before));
         if gone != 0 {
