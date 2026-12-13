@@ -22,12 +22,27 @@ use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
 
+/// `WINMAC_FENCE_REF=1` (off unless set, adapted from VODKA 0.4.6 / larp #3033):
+/// retains a COM reference on fences across async Metal queue signals and
+/// releases it after `pay()`, preventing UAF if the title releases a fence
+/// while GPU work is still in flight.
+fn fence_ref_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_FENCE_REF");
+        if on {
+            tracing::info!("WINMAC_FENCE_REF=1: fences retained across async Metal queue signals");
+        }
+        on
+    })
+}
+
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
 struct Owed {
     serial: u64,
     writes: Vec<(u64, Written, usize)>,
-    signals: Vec<(usize, u64)>,
+    signals: Vec<(usize, u64, bool)>,
     /// IDs in [`PENDING`] cleared once `pay` has written `writes` and `signals`.
     pending_ids: Vec<u64>,
     /// The segments, kept until then (their streams' argument bytes and
@@ -116,6 +131,7 @@ enum SubmitJob {
         fence: usize,
         value: u64,
         pending_id: u64,
+        kept: bool,
     },
     Present {
         frame: u64,
@@ -365,8 +381,11 @@ fn pay(owed: Owed) {
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);
     }
-    for (fence, value) in owed.signals {
+    for (fence, value, kept) in owed.signals {
         crate::fence::set(fence as This, value);
+        if kept {
+            crate::fence::let_go(fence as This);
+        }
     }
     finish_pending(&owed.pending_ids);
 }
@@ -496,7 +515,7 @@ fn pump(s: &mut State) -> u32 {
     let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
+        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id, kept: fence_ref_on() });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
@@ -638,8 +657,12 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
         pump(&mut s);
     } else {
+        let kept = fence_ref_on();
+        if kept {
+            crate::fence::keep(fence);
+        }
         let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
+        enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id, kept });
     }
 }
 
@@ -821,7 +844,7 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Signal { fence, value, pending_id } => {
+                    SubmitJob::Signal { fence, value, pending_id, kept } => {
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             if can_pay_immediately(&c.owed, m.completed(), c.last) {
@@ -832,7 +855,7 @@ fn workers() {
                                     &mut c.owed,
                                     last,
                                     Owed {
-                                        signals: vec![(fence, value)],
+                                        signals: vec![(fence, value, kept)],
                                         pending_ids: vec![pending_id],
                                         ..Default::default()
                                     },
@@ -843,6 +866,9 @@ fn workers() {
                         };
                         if immediate {
                             crate::fence::set(fence as This, value);
+                            if kept {
+                                crate::fence::let_go(fence as This);
+                            }
                             finish_pending(&[pending_id]);
                         }
                     }
@@ -967,7 +993,7 @@ mod tests {
         assert!(!can_pay_immediately(&owed, 4, 5));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
-        owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
+        owe(&mut owed, 5, Owed { signals: vec![(1, 10, false)], ..Default::default() });
         assert!(!can_pay_immediately(&owed, 5, 5));
         assert!(!can_pay_immediately(&owed, 99, 5));
 

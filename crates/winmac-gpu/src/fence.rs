@@ -183,6 +183,30 @@ pub(crate) fn let_go(this: This) {
     release(this);
 }
 
+/// RAII COM reference to a [`Fence`] (adapted from VODKA 0.4.6 / larp #3033).
+#[allow(dead_code)]
+pub(crate) struct FenceRef(usize);
+
+#[allow(dead_code)]
+impl FenceRef {
+    pub(crate) fn retain(this: This) -> Self {
+        keep(this);
+        Self(this as usize)
+    }
+
+    pub(crate) fn raw(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let_go(self.0 as This);
+        }
+    }
+}
+
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
