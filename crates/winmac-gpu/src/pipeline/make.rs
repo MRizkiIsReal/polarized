@@ -42,6 +42,9 @@ pub(crate) struct Pending {
     taken: AtomicBool,
     /// The first title frame a use waited for it (`WINMAC_LIVE_BUDGET`); `u64::MAX` before.
     first_wait_frame: AtomicU64,
+    /// Last frame a thread waited on this pipeline (`WINMAC_ASYNC_GEOM=1` deduplicates
+    /// concurrent recording-thread waits on the same uncompiled pipeline).
+    wait_frame: AtomicU64,
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`WINMAC_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
@@ -90,6 +93,7 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
+            wait_frame: AtomicU64::new(u64::MAX),
             made,
             metal: OnceLock::new(),
             skipped_shader,
@@ -234,11 +238,28 @@ const GRAPHICS_QUIET_MS: u64 = 80;
 const COMPUTE_QUIET_MS: u64 = 100;
 const GRAPHICS_BURST_MS: u64 = 12;
 const COMPUTE_BURST_MS: u64 = 20;
+const ASYNC_GEOM_MS: u64 = 4;
 const BURST_QUEUE: u64 = 8;
 
 fn live_budget_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("WINMAC_LIVE_BUDGET"))
+}
+
+/// `WINMAC_ASYNC_GEOM=1` (off unless set, inspired by VODKA 0.2.1 async PSO):
+/// past frame 300, non-screen graphics pipelines wait at most `ASYNC_GEOM_MS`
+/// (4 ms — enough for cached binary-archive hits, avoiding 80 ms mid-game stalls)
+/// and deduplicate concurrent thread waits on the same pipeline within a frame.
+/// Compute and screen-pass pipelines keep their normal wait budgets.
+fn async_geom_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_ASYNC_GEOM");
+        if on {
+            tracing::info!(ms = ASYNC_GEOM_MS, "WINMAC_ASYNC_GEOM=1: non-screen graphics pipelines compile asynchronously without 80 ms stalls");
+        }
+        on
+    })
 }
 
 /// `WINMAC_GRAPHICS_BUDGET_MS`: the wait for a graphics pipeline past the first 300 frames.
@@ -255,11 +276,29 @@ fn compute_budget_override() -> Option<u64> {
 
 /// A frame's wait budget for a pipeline that is no screen pass.
 fn live_budget(on: bool, graphics: bool, frame: u64, first_frame: bool, waiting: u64, override_ms: Option<u64>) -> Duration {
-    if frame < 300 || !(on || override_ms.is_some()) {
+    live_budget_with_async(on, false, graphics, frame, first_frame, waiting, override_ms)
+}
+
+fn live_budget_with_async(
+    on: bool,
+    async_geom: bool,
+    graphics: bool,
+    frame: u64,
+    first_frame: bool,
+    waiting: u64,
+    override_ms: Option<u64>,
+) -> Duration {
+    if frame < 300 || !(on || async_geom || override_ms.is_some()) {
         return BUDGET;
     }
     if let Some(ms) = override_ms {
         return Duration::from_millis(ms);
+    }
+    if async_geom && graphics {
+        return Duration::from_millis(ASYNC_GEOM_MS);
+    }
+    if !on {
+        return BUDGET;
     }
     let ms = if first_frame && waiting <= BURST_QUEUE {
         if graphics { GRAPHICS_QUIET_MS } else { COMPUTE_QUIET_MS }
@@ -421,8 +460,20 @@ fn wait(p: &Pending, frame: u64) {
         Err(prev) => prev == frame,
     };
     let graphics = p.graphics.is_some();
+    let async_geom = async_geom_on();
+    if async_geom && graphics && frame >= 300 && p.wait_frame.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
     let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
-    let budget = live_budget(live_budget_on(), graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
+    let budget = live_budget_with_async(
+        live_budget_on(),
+        async_geom,
+        graphics,
+        frame,
+        first_frame,
+        WAITING.load(Ordering::Relaxed),
+        override_ms,
+    );
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;
@@ -627,6 +678,9 @@ mod tests {
         assert_eq!(live_budget(true, false, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(COMPUTE_BURST_MS));
         assert_eq!(live_budget(true, true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
         assert_eq!(live_budget(true, false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+        assert_eq!(live_budget_with_async(true, true, true, 500, true, 1, None), Duration::from_millis(ASYNC_GEOM_MS));
+        assert_eq!(live_budget_with_async(true, true, false, 500, true, 1, None), Duration::from_millis(COMPUTE_QUIET_MS));
+        assert_eq!(live_budget_with_async(true, true, true, 100, true, 1, None), BUDGET);
     }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
