@@ -22,6 +22,22 @@ use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
 
+/// `WINMAC_GPU_WATCHDOG_S=<sec>` (off unless set, adapted from VODKA 0.3.0 `cardwait`):
+/// logs an error if a Metal command buffer serial fails to complete within `<sec>` seconds.
+fn gpu_watchdog_secs() -> u64 {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        let s = std::env::var("WINMAC_GPU_WATCHDOG_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if s > 0 {
+            tracing::info!(seconds = s, "WINMAC_GPU_WATCHDOG_S: Metal GPU hang watchdog enabled");
+        }
+        s
+    })
+}
+
 /// `WINMAC_FENCE_REF=1` (off unless set, adapted from VODKA 0.4.6 / larp #3033):
 /// retains a COM reference on fences across async Metal queue signals and
 /// releases it after `pay()`, preventing UAF if the title releases a fence
@@ -894,10 +910,13 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            let watchdog = gpu_watchdog_secs();
+            let mut stuck: Option<(u64, std::time::Instant, Option<std::time::Instant>)> = None;
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                     while c.owed.is_empty() {
+                        stuck = None;
                         if !held_poll() {
                             c = OWING.wait_timeout(c, IDLE_POLL).unwrap_or_else(|e| e.into_inner()).0;
                             if c.owed.is_empty() {
@@ -926,8 +945,29 @@ fn workers() {
                 };
                 m.wait(next, Duration::from_millis(100));
                 if complete() {
+                    stuck = None;
                     let mut s = state();
                     pump(&mut s);
+                } else if watchdog > 0 && next != 0 {
+                    let now = std::time::Instant::now();
+                    let entry = match stuck {
+                        Some((s, since, last_log)) if s == next => (s, since, last_log),
+                        _ => (next, now, None),
+                    };
+                    let waited = now.duration_since(entry.1);
+                    let due = entry.2.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+                    if waited >= Duration::from_secs(watchdog) && due {
+                        tracing::error!(
+                            serial = next,
+                            completed = m.completed(),
+                            gpu_errors = m.errors(),
+                            waited_s = waited.as_secs(),
+                            "metal gpu watchdog: command buffer serial did not complete (WINMAC_GPU_WATCHDOG_S)"
+                        );
+                        stuck = Some((next, entry.1, Some(now)));
+                    } else {
+                        stuck = Some(entry);
+                    }
                 }
             }
         });
