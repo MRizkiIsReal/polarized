@@ -2114,13 +2114,13 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Sampler(words) if sampler => {
             meta.cache_sampler = true;
-            sampler_entry(*words)
+            sampler_entry(crate::mip_bias::adjust_words(*words))
         }
         View::ConsoleSampler(words) if sampler => {
             meta.cache_sampler = true;
             let d = crate::sampler::console(words, true);
             let b = d.BorderColor;
-            sampler_entry([
+            sampler_entry(crate::mip_bias::adjust_words([
                 d.Filter.0 as u32,
                 d.AddressU.0 as u32,
                 d.AddressV.0 as u32,
@@ -2134,7 +2134,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 b[3].to_bits(),
                 d.MinLOD.to_bits(),
                 d.MaxLOD.to_bits(),
-            ])
+            ]))
         }
         _ => unwritten(sampler),
     }

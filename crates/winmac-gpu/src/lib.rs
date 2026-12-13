@@ -117,6 +117,7 @@ pub mod list;
 mod list_bench;
 #[cfg(windows)]
 mod memory;
+mod mip_bias;
 #[cfg(windows)]
 mod native_metal;
 // mac: the recorder's `format reads` reason, worked out per bind

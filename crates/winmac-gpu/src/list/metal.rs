@@ -2155,6 +2155,9 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     {
         return false;
     }
+    if desc.output_size[0] > 0 {
+        crate::mip_bias::set_scale(Some(desc.input_size[0] as f32 / desc.output_size[0] as f32));
+    }
     let opt_tex = |p: This| (!p.is_null() && crate::resource::is_resource(p)).then(|| crate::metal::texture::texture(p)).flatten();
     let depth = opt_tex(desc.depth);
     let motion = opt_tex(desc.motion);
