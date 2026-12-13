@@ -25,6 +25,54 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+/// `WINMAC_FRAME_SPIN_US=<us>` (default 0, ported from VODKA 0.3.2/0.5.1):
+/// final spin-wait tail before a frame deadline (e.g. 1500 us) to absorb
+/// OS sleep() overshoot for steady 30/40/60 FPS cap pacing at 120 Hz.
+fn spin_margin() -> Duration {
+    static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let us = std::env::var("WINMAC_FRAME_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |us| us.min(4_000));
+        if us > 0 {
+            tracing::info!(spin_us = us, "WINMAC_FRAME_SPIN_US: hybrid sleep+spin frame pacer enabled");
+        }
+        Duration::from_micros(us)
+    })
+}
+
+fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
+    if wait.is_zero() || margin.is_zero() {
+        return (wait, Duration::ZERO);
+    }
+    if wait > margin {
+        (wait - margin, margin)
+    } else {
+        (Duration::ZERO, wait)
+    }
+}
+
+fn sleep_then_spin(wait: Duration, margin: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    if margin.is_zero() {
+        std::thread::sleep(wait);
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let (coarse, _) = sleep_spin_split(wait, margin);
+    if !coarse.is_zero() {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 struct Clock {
     start: Instant,
     interval: Duration,
@@ -168,11 +216,12 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
+    let margin = spin_margin();
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_then_spin(limit, margin);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(wait, margin);
         S_OK
     };
     #[cfg(feature = "diagnostics")]
