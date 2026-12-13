@@ -2466,6 +2466,7 @@ static NSString *const MVFG_SOURCE =
     @"constant uint F_NOBOTH         = 128u;\n"
     @"constant uint F_MVFLIP         = 256u;\n"
     @"constant uint F_NOTEXT         = 512u;\n"
+    @"constant uint F_CLEAN_GHOST    = 1024u;\n"
     @"constant uint F_NOFRINGE       = 0x80000000u;\n"
     @"\n"
     @"inline float rz_of(float d, uint flags) {\n"
@@ -2980,9 +2981,13 @@ static NSString *const MVFG_SOURCE =
     @"        mA_land = mA_at(mvA, ra, C.rszA, C.vscaleA, C.flags);\n"
     @"        const float zA = meters(rzA_at(depthA, ra, C.rszA, C.flags), C.nearp, C.farp);\n"
     @"        const float far_k = (C.flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;\n"
-    @"        visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;\n"
+    @"        if ((C.flags & F_CLEAN_GHOST) != 0u && length(m) > 2.0) {\n"
+    @"            visA = zA > zP * 0.96 - 0.05 && zA < zP * (1.12 + 0.5 * far_k) + 0.35;\n"
+    @"        } else {\n"
+    @"            visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;\n"
+    @"        }\n"
     @"        if (visA && visB0) {\n"
-    @"            const float lim_m = max(4.0, 0.6 * length(v.xy));\n"
+    @"            const float lim_m = ((C.flags & F_CLEAN_GHOST) != 0u) ? max(2.5, 0.35 * length(v.xy)) : max(4.0, 0.6 * length(v.xy));\n"
     @"            softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));\n"
     @"        }\n"
     @"    }\n"
@@ -3081,9 +3086,19 @@ static NSString *const MVFG_SOURCE =
     @"    }\n"
     @"\n"
     @"    // Disocclusion / double-image ghost suppression: when both warped samples disagree\n"
-    @"    // strongly (common on fast-moving limbs at 8-15 real FPS), bias cleanly toward the\n"
-    @"    // closer-in-time frame instead of averaging mismatched foreground + background colors.\n"
-    @"    if (visA && visB && dw > 40.0) {\n"
+    @"    // strongly (common on fast-moving limbs/silhouettes), snap cleanly toward a single\n"
+    @"    // frame instead of averaging mismatched foreground + background colors.\n"
+    @"    if ((C.flags & F_CLEAN_GHOST) != 0u) {\n"
+    @"        if (visA && visB && (dw > 18.0 || softA < 0.5)) {\n"
+    @"            const float gk_col = saturate((dw - 18.0) / 24.0);\n"
+    @"            const float gk_mv  = saturate((0.5 - softA) * 2.0);\n"
+    @"            const float ghost_k = max(gk_col, gk_mv);\n"
+    @"            const float4 prefer = (hole ? cA : ((C.t >= 0.5) ? cB : cA));\n"
+    @"            o = mix(o, prefer, ghost_k);\n"
+    @"        } else if (hole && visA && !visB && dw > 18.0) {\n"
+    @"            o = cA;\n"
+    @"        }\n"
+    @"    } else if (visA && visB && dw > 40.0) {\n"
     @"        const float ghost_k = saturate((dw - 40.0) / 40.0);\n"
     @"        const float4 prefer = (C.t >= 0.5) ? cB : cA;\n"
     @"        o = mix(o, prefer, ghost_k * 0.85);\n"
@@ -3537,12 +3552,18 @@ static int mvfg_generate(id<MTLCommandBuffer> commands, id<MTLTexture> src, doub
         } else {
             nearp = 0.1f; farp = 10000.0f;
         }
+        static int mvfg_clean_on = -1;
+        if (mvfg_clean_on < 0) {
+            const char *mc = getenv("WINMAC_MVFG_CLEAN");
+            mvfg_clean_on = mc && *mc && strcmp(mc, "0") != 0;
+            if (mvfg_clean_on) fprintf(stderr, "winmac_metal: mvfg anti-ghosting enabled (WINMAC_MVFG_CLEAN=1)\n");
+        }
         struct mvfg_consts c = {
             { (uint32_t)fg_depth_r32f.width, (uint32_t)fg_depth_r32f.height },
             { (uint32_t)mvfg_da.width, (uint32_t)mvfg_da.height },
             { (uint32_t)ow, (uint32_t)oh },
             { vs[0], vs[1] }, { mvfg_a_vs[0], mvfg_a_vs[1] },
-            0.5f, (fg_snap_depth_rev ? 1u : 0u) | 512u /* F_NOTEXT */, nearp, farp,
+            0.5f, (fg_snap_depth_rev ? 1u : 0u) | 512u /* F_NOTEXT */ | (mvfg_clean_on ? 1024u /* F_CLEAN_GHOST */ : 0u), nearp, farp,
         };
         if (mvfg_encode(commands, c, n, fg_prev_color, cur, mvfg_da, mvfg_ma, fg_depth_r32f, fg_motion_snap)) made = n - 1;
         if (made && !mvfg_said++)
