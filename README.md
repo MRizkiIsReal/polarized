@@ -1,13 +1,18 @@
 # Polarized
 
-**Polarized is a fork of [WinMac](https://github.com/sahib453/WinMac) by sahib453.** It adds motion-vector frame generation and a low-latency mode to WinMac's native Metal bridge. Both are opt-in switches. With neither set, the bridge behaves like upstream. Everything below the line after this section is upstream WinMac's README, unchanged.
+**Polarized is a fork of [WinMac](https://github.com/sahib453/WinMac) by sahib453.** It adds motion-vector frame generation, a low-latency mode, and opt-in stability, UMA memory, fidelity, and pacing switches tuned for 16 GB Apple Silicon Macs. All added behaviors are behind `WINMAC_*` switches; with none enabled, Polarized behaves like upstream WinMac. Everything below the line after this section is upstream WinMac's README, unchanged.
 
-The only changed source file is `tools/macos/metal-bridge.sh`. The switches were tuned on a 16 GB MacBook Pro M5 with a 120 Hz display.
+The switches were tuned on a 16 GB MacBook Pro M5 with a 120 Hz display.
 
 ## What it adds
 
 - **Frame generation, 2x / 3x / 4x (`WINMAC_FG_MODE=mvfg2x|mvfg3x|mvfg4x`).** It builds 1 to 3 frames between every two frames the title renders, from the title's depth and motion vectors. A separate present thread shows them, paced on the display's refresh grid, so the title's thread does not wait while each generated frame is shown. The frame counter shows the rate you see, plus the title's own frame time. `WINMAC_FG_MAX_LATENCY_MS=<ms>` limits how long the generated frames may delay the real one. By default they are spread evenly, with no limit.
 - **Low-latency mode (`WINMAC_LOW_LATENCY=on|boost`).** This does what NVIDIA Reflex "On" does, the way LatencyFleX and AMD Anti-Lag do it on any GPU. Each present waits until the GPU has finished the previous frame (100 ms at most), so the CPU never queues frames ahead of the GPU. `boost` also runs the present thread at the highest scheduling priority. NVIDIA Reflex itself needs an NVIDIA GPU and driver, so it cannot run on a Mac.
+- **Host telemetry, stability, UMA memory, fidelity, and pacing switches:**
+  - Telemetry & clean exit: host `phys_footprint` / `vm.swapusage` / macOS memory-pressure logging, CPU frame time and accurate `>=50 ms` hitch counting, `SIGTERM` / exit Metal binary archive and pipeline list flush.
+  - Stability: `WINMAC_PREWARM_SCREEN=1`, `WINMAC_PIPELINE_WORKERS=<n>`, `WINMAC_FENCE_REF=1`, `WINMAC_GPU_WATCHDOG_S=<sec>`.
+  - UMA 16 GB memory: `WINMAC_PAGER_STEP_MB=4|8|16|32`, `WINMAC_PAGER_REAP_MS=<ms>`, `WINMAC_METAL_SEG_HEAPS=1`, `WINMAC_METAL_BUF_HEAP_MB=<16..256>`, `WINMAC_METAL_PRESSURE_GOV=1`.
+  - Fidelity & GPU/CPU trim: `WINMAC_MIP_STORE_FALLBACK=1`, `WINMAC_FRAME_SPIN_US=<0..4000>`, `WINMAC_XMA_CURSOR=1`, and opt-out post-processing strips `WINMAC_HEAT_HAZE=0`, `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`, `WINMAC_DARK_EDGES=0`.
 
 ## Build and run
 
@@ -35,11 +40,12 @@ Two lines in the log show the switches at work:
 
 ## Credits and license
 
-- [WinMac](https://github.com/sahib453/WinMac) by sahib453 (GPL-3.0): everything this fork builds on.
+- [WinMac](https://github.com/sahib453/WinMac) by sahib453 (GPL-3.0-or-later): everything this fork builds on.
+- [VODKA](https://github.com/skuza-oss/vodka) by skuza-oss and upstream `larpcity/larp` (GPL-3.0-or-later): hybrid sleep+spin frame pacing, sequential XMA `PacketCursor` (`#3828`), async fence lifetime retention (`#3033`), size-segregated heap design (`#1017`), GPU hang watchdog design, screen-pass prewarm / stall telemetry design, and GFX10 post-processing shader strips (originally adapted from Darner by TrustNo1, VIda, and ZiZc3).
 - The frame generation kernels come from [MetalVI](https://github.com/ShivamCodesBS/MetalVI)'s MVFG by ShivamCodesBS (`wt/native/host/victory/victory-gpu/src/metal/mvfg.rs`, GPL-3.0), which was itself ported from larpcity/larp. One change was made: the guard for text baked into the frame is off, because WinMac draws its HUD on a separate plane.
 - The present worker and refresh-grid pacing follow [macbox-gdk](https://github.com/srt54558/macbox-gdk) (GPL-3.0).
 
-Polarized is under the GPL-3.0, like WinMac. See [LICENSE](LICENSE).
+Polarized is under the GPL-3.0-or-later, like WinMac. See [LICENSE](LICENSE).
 
 ---
 
