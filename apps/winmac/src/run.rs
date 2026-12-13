@@ -491,6 +491,7 @@ pub fn run(
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());
     crate::hooks::render_scale(image.base(), matches!(console, Console::SeriesS));
+    crate::hooks::aim_vignette(image.base());
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     winmac_hle::runtime::use_console_timers();

@@ -47,6 +47,23 @@ pub struct Hooks {
     /// decides the internal render size fed to the FidelityFX / MetalFX temporal
     /// upscaler (`WINMAC_RENDER_SCALE`, ported from VODKA / larp).
     pub fsr_render_size: Option<Function>,
+    /// Exposure spot-meter vignette guards when aiming or moving fast
+    /// (`WINMAC_AIM_VIGNETTE=0`, ported from VODKA / Darner / ZiZc3).
+    pub aim_vignette: Option<AimVignette>,
+}
+
+/// Two byte-verified `jne rel8` guards skipping the aim and high-speed spot-meter
+/// vignette blocks when `WINMAC_AIM_VIGNETTE=0` rewrites `0x75` -> `0xeb`.
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
 }
 
 /// The title's density getters. Each returns a `f32` multiplier in `xmm0`; a detour runs the
@@ -122,6 +139,14 @@ const HOOKS: Hooks = Hooks {
         rva: 0x28E_F680,
         entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
         rip_relative: &[],
+    }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
     }),
 };
 
@@ -241,5 +266,15 @@ mod tests {
         assert_eq!(scaled_render_size(1280, 720, 0.55), (704, 400));
         assert_eq!(scaled_render_size(1280, 720, 0.58), (736, 416));
         assert_eq!(scaled_render_size(1280, 720, 2.0 / 3.0), (848, 480));
+    }
+
+    #[test]
+    fn aim_vignette_guards_end_in_short_jne() {
+        let av = hooks().aim_vignette.expect("aim_vignette guards");
+        for (rva, bytes) in av.guards {
+            assert!(bytes.len() >= 2);
+            assert_eq!(bytes[bytes.len() - 2], 0x75, "guard at {rva:#x} must end in jne rel8");
+        }
+        assert_eq!(av.jumps(), [0x49_6ab6, 0x49_6b51]);
     }
 }

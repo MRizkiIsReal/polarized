@@ -296,3 +296,37 @@ pub fn render_scale(base: usize, series_s: bool) {
         Err(e) => println!("render scale   not applied: detour failed ({e})"),
     }
 }
+
+/// `WINMAC_AIM_VIGNETTE=0`: skips the aim and high-speed spot-meter vignette
+/// blocks (`jne rel8` -> `jmp rel8`, byte-verified before patching). Kept by default.
+pub fn aim_vignette(base: usize) {
+    let off = std::env::var("WINMAC_AIM_VIGNETTE")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    if !off {
+        return;
+    }
+    let Some(av) = winmac_game::hooks::hooks().aim_vignette else {
+        println!("aim vignette   not applied: no guards in table");
+        return;
+    };
+    for &(rva, expected) in &av.guards {
+        // SAFETY: mapped title image; compare full guard sequence before patching.
+        let now = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if now != expected {
+            println!("aim vignette   not applied: guard at title+{rva:#x} differs");
+            return;
+        }
+    }
+    let jumps = av.jumps();
+    let ok = jumps
+        .into_iter()
+        .all(|at| winmac_loader::patch_code(base as u64, at as u32, &[0x75], &[0xeb]));
+    if ok {
+        println!(
+            "aim vignette   off: skipped aim and speed vignette blocks (title+{:#x}, title+{:#x}; WINMAC_AIM_VIGNETTE=0)",
+            jumps[0], jumps[1]
+        );
+    } else {
+        println!("aim vignette   not applied: could not write patch");
+    }
+}
