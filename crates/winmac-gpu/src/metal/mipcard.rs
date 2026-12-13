@@ -196,6 +196,14 @@ impl Hosted {
         { false }
     }
 
+    /// Whether its Metal texture has already been created.
+    pub(crate) fn is_ready(&self) -> bool {
+        #[cfg(windows)]
+        { matches!(self.texture.get(), Some(Some(_))) }
+        #[cfg(not(windows))]
+        { true }
+    }
+
     /// Its bytes on the card; none for one Metal did not make.
     pub(crate) fn bytes(&self) -> Option<u64> {
         (!self.unmade()).then_some(self.bytes)

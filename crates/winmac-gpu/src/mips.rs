@@ -1528,8 +1528,9 @@ impl Store {
         }
     }
 
-    /// Finest kept (`users == 0`, already uploaded on the GPU) texture in the
-    /// store sharing `ident` (`WINMAC_MIP_STORE_FALLBACK`).
+    /// Finest already-created GPU texture in the store sharing `ident`
+    /// (`WINMAC_MIP_STORE_FALLBACK`), covering both kept (`users == 0`) and
+    /// active-shown (`users > 0`) level sets.
     #[allow(dead_code)]
     fn kept_for_ident(&self, ident: u64) -> Option<Arc<Hosted>> {
         let names = self.by_ident.get(&ident)?;
@@ -1537,7 +1538,7 @@ impl Store {
             .iter()
             .filter_map(|name| {
                 let s = self.by_name.get(name)?;
-                (s.users == 0 && !s.hosted.unmade()).then_some((name.first, &s.hosted))
+                (!s.hosted.unmade() && s.hosted.is_ready()).then_some((name.first, &s.hosted))
             })
             .min_by_key(|&(first, _)| first)
             .map(|(_, h)| h.clone())
@@ -1621,17 +1622,17 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
-/// Scales the kept-mip ceiling down under real macOS memory pressure
-/// (`0=normal`, `1=warn`, `2=critical`) or when Metal allocation exceeds
-/// the governor target (`WINMAC_METAL_PRESSURE_GOV=1`).
+/// Scales the kept-mip ceiling down only on critical macOS memory pressure
+/// (`pressure >= 2`) or when Metal allocation exceeds the governor target
+/// (`WINMAC_METAL_PRESSURE_GOV=1`). Steady-state `warn` (`pressure == 1`) on
+/// 16 GB UMA keeps the full ceiling so mip streaming does not thrash into
+/// null-view foliage flicker.
 fn kept_limit_for_pressure(target: u64, cap: Option<u64>, pressure: u64, over_target: bool) -> u64 {
     let base = kept_limit(target, cap);
     if pressure >= 2 {
-        base.min(16 << 20)
-    } else if pressure == 1 {
-        (base / 2).max(32 << 20).min(base)
+        base.min(64 << 20)
     } else if over_target {
-        (base * 3 / 4).max(64 << 20).min(base)
+        (base * 3 / 4).max(192 << 20).min(base)
     } else {
         base
     }
@@ -1696,8 +1697,9 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
         assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 0, false), 320 << 20);
         assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 0, true), 240 << 20);
-        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 1, false), 160 << 20);
-        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 2, false), 16 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 1, false), 320 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 1, true), 240 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 2, false), 64 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);

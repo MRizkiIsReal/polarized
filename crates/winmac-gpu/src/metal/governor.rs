@@ -169,6 +169,26 @@ pub(crate) fn pressure_level() -> u64 {
     PRESSURE.load(Relaxed)
 }
 
+/// Target unused-texture bytes to evict under real macOS memory pressure
+/// (`WINMAC_METAL_PRESSURE_GOV=1`) even when Metal `currentAllocatedSize` is
+/// still below `Figures::target()`: warn (1) trims unused textures down to
+/// 64 MiB, critical (2+) trims down to 16 MiB.
+fn pressure_evict_bytes_for(unused_bytes: u64, pressure: u64) -> u64 {
+    match pressure {
+        0 => 0,
+        1 => unused_bytes.saturating_sub(64 << 20),
+        _ => unused_bytes.saturating_sub(16 << 20),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn pressure_evict_bytes(unused_bytes: u64) -> u64 {
+    if !pressure_gov_on() {
+        return 0;
+    }
+    pressure_evict_bytes_for(unused_bytes, PRESSURE.load(Relaxed))
+}
+
 /// The last look: the system's working set (0: no look yet) and the use.
 static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
@@ -469,5 +489,14 @@ mod tests {
         assert!(line.contains("textures 2560 MiB (2400 used)"), "{line}");
         let named = Figures::new(17_800 * MIB, 10 * GIB, 12 * GIB);
         assert!(super::line(named, 0, 0, &[0; COUNTS], &pools).contains("of a budget of 12.00 GiB (WINMAC_METAL_GOVERNOR_GB; the system's 17.38)"));
+    }
+
+    #[test]
+    fn pressure_eviction_targets_unused_textures_at_warn_and_critical() {
+        assert_eq!(pressure_evict_bytes_for(215 * MIB, 0), 0);
+        assert_eq!(pressure_evict_bytes_for(215 * MIB, 1), 151 * MIB);
+        assert_eq!(pressure_evict_bytes_for(48 * MIB, 1), 0);
+        assert_eq!(pressure_evict_bytes_for(215 * MIB, 2), 199 * MIB);
+        assert_eq!(pressure_evict_bytes_for(12 * MIB, 2), 0);
     }
 }

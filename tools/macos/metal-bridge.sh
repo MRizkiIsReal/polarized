@@ -8456,7 +8456,11 @@ static NTSTATUS memory(void *p)
         long long w = atomic_load(&mem_wrap);
         a->wraps = w > 0 ? (u64)w : 0;
         a->pressure = atomic_load(&host_pressure_level);
-        if (a->target && a->allocated > a->target) prune_empty_tex_heaps();
+        static int pgov_on = -1;
+        static u64 pgov_tick;
+        if (pgov_on < 0) { const char *e = getenv("WINMAC_METAL_PRESSURE_GOV"); pgov_on = e && *e && strcmp(e, "0") != 0; }
+        if ((a->target && a->allocated > a->target) || (pgov_on && a->pressure > 0 && (++pgov_tick % 5 == 0)))
+            prune_empty_tex_heaps();
         a->pruned = atomic_load(&pruned_bytes);
         if (a->detail) {
             a->phys_footprint = self_phys_footprint();

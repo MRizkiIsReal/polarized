@@ -601,8 +601,9 @@ pub(crate) fn evict_unused(frame: u64) {
             mip_census(frame);
         }
     }
-    // What the governor asks to be let go: the bytes past its target (0: at or under it, or off).
-    let over = super::governor::over();
+    // What the governor asks to be let go: the bytes past its target or
+    // unused-texture trim under macOS memory pressure (`WINMAC_METAL_PRESSURE_GOV=1`).
+    let over = super::governor::over().max(super::governor::pressure_evict_bytes(unused_b));
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
