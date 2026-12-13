@@ -1539,10 +1539,19 @@ impl Store {
         if self.looked != Some(frame) {
             self.looked = Some(frame);
             #[cfg(not(windows))]
-            let target = 0;
+            let (target, pressure, over_target) = (0u64, 0u64, false);
             #[cfg(windows)]
-            let target = crate::metal::governor::figures().map_or(0, |f| f.target());
-            self.limit = kept_limit(target, kept_cap());
+            let (target, pressure, over_target) = if crate::metal::governor::pressure_gov_on() {
+                let figs = crate::metal::governor::figures();
+                (
+                    figs.map_or(0, |f| f.target()),
+                    crate::metal::governor::pressure_level(),
+                    figs.is_some_and(|f| f.over(0) > 0),
+                )
+            } else {
+                (crate::metal::governor::figures().map_or(0, |f| f.target()), 0, false)
+            };
+            self.limit = kept_limit_for_pressure(target, kept_cap(), pressure, over_target);
         }
         self.trim_to_limit(frame);
     }
@@ -1573,6 +1582,39 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
+/// Scales the kept-mip ceiling down under real macOS memory pressure
+/// (`0=normal`, `1=warn`, `2=critical`) or when Metal allocation exceeds
+/// the governor target (`WINMAC_METAL_PRESSURE_GOV=1`).
+fn kept_limit_for_pressure(target: u64, cap: Option<u64>, pressure: u64, over_target: bool) -> u64 {
+    let base = kept_limit(target, cap);
+    if pressure >= 2 {
+        base.min(16 << 20)
+    } else if pressure == 1 {
+        (base / 2).max(32 << 20).min(base)
+    } else if over_target {
+        (base * 3 / 4).max(64 << 20).min(base)
+    } else {
+        base
+    }
+}
+
+/// Non-blocking trim of kept mip textures requested by the pressure-aware
+/// Metal governor (`WINMAC_METAL_PRESSURE_GOV=1`). Returns bytes released.
+#[cfg(windows)]
+pub(crate) fn trim_for_pressure(pressure: u64, over_target: bool) -> u64 {
+    let Ok(mut guard) = MIPS.try_lock() else { return 0 };
+    let Some(m) = guard.as_mut() else { return 0 };
+    if m.store.kept.is_empty() {
+        return 0;
+    }
+    let target = crate::metal::governor::figures().map_or(0, |f| f.target());
+    let limit = kept_limit_for_pressure(target, kept_cap(), pressure, over_target);
+    m.store.limit = limit;
+    let before = m.store.kept_bytes;
+    m.store.trim_to_limit(crate::frame::current());
+    before.saturating_sub(m.store.kept_bytes)
+}
+
 /// `WINMAC_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1598,6 +1640,10 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 0, false), 320 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 0, true), 240 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 1, false), 160 << 20);
+        assert_eq!(super::kept_limit_for_pressure(7680 << 20, Some(320 << 20), 2, false), 16 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);

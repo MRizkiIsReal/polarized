@@ -145,6 +145,30 @@ fn reset_room() -> u64 {
     })
 }
 
+/// Whether real macOS memory-pressure governor actions are enabled
+/// (`WINMAC_METAL_PRESSURE_GOV=1`, off unless set): scales kept-mip ceiling
+/// dynamically with macOS memory pressure (`0=normal, 1=warn, 2=critical`),
+/// trims kept mip textures on eviction passes, and requests immediate pager
+/// arena reaping.
+pub(crate) fn pressure_gov_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_PRESSURE_GOV");
+        if on {
+            tracing::info!("WINMAC_METAL_PRESSURE_GOV=1: governor scales kept-mip cache and triggers arena reaps under macOS memory pressure");
+        }
+        on
+    })
+}
+
+/// Last macOS memory pressure level reported by the bridge (`0=normal, 1=warn, 2=critical`).
+static PRESSURE: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn pressure_level() -> u64 {
+    PRESSURE.load(Relaxed)
+}
+
 /// The last look: the system's working set (0: no look yet) and the use.
 static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
@@ -200,7 +224,8 @@ pub(crate) const TARGETS: usize = 4;
 pub(crate) const TARGET_BYTES: usize = 5;
 const PASSES: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+const KEPT_MIPS_BYTES: usize = 8;
+const COUNTS: usize = 9;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -237,6 +262,7 @@ pub(crate) fn look(frame: u64) -> bool {
     }
     SYSTEM.store(memory.working_set, Relaxed);
     USED.store(memory.allocated, Relaxed);
+    PRESSURE.store(memory.pressure, Relaxed);
     GROWN.store(0, Relaxed);
     let f = Figures::new(memory.working_set, memory.allocated, asked());
     said.peak = said.peak.max(f.used);
@@ -253,10 +279,21 @@ pub(crate) fn look(frame: u64) -> bool {
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
     drop(said);
-    let pass = (over || ASKED_PASS.load(Relaxed)) && frame.is_multiple_of(EVICT_EVERY);
+    let pgov = pressure_gov_on();
+    let under_pressure = pgov && memory.pressure > 0;
+    let pass = (over || under_pressure || ASKED_PASS.load(Relaxed)) && frame.is_multiple_of(EVICT_EVERY);
     if pass {
         ASKED_PASS.store(false, Relaxed);
         add(PASSES, 1);
+        if pgov {
+            let freed = crate::mips::trim_for_pressure(memory.pressure, over);
+            if freed > 0 {
+                add(KEPT_MIPS_BYTES, freed);
+            }
+            if under_pressure || over {
+                crate::pager::request_reap_now();
+            }
+        }
     }
     pass
 }
@@ -270,12 +307,24 @@ fn gib(bytes: u64) -> f64 {
 /// bridge gave back).
 fn line(f: Figures, peak: u64, pruned: u64, counts: &[u64; COUNTS], pools: &super::bridge::MemoryArgs) -> String {
     let mib = |b: u64| b >> 20;
+    let extra = if pools.wraps > 0 || pools.pressure > 0 || pools.phys_footprint > 0 || counts[KEPT_MIPS_BYTES] > 0 {
+        format!(
+            "; wraps {} MiB (non-evictable), pressure {}, footprint {} MiB, swap {} MiB, kept mips trimmed {} MiB",
+            mib(pools.wraps),
+            pools.pressure,
+            mib(pools.phys_footprint),
+            mib(pools.swap_used),
+            mib(counts[KEPT_MIPS_BYTES]),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "metal memory governor: target {:.2} of a budget of {:.2} GiB{}, the use {:.2} GiB, {} it by {} MiB, the highest \
          since the last line {:.2}; since the last line: {} of {} looks over the target, {} eviction passes for it, {} \
          unused textures let go for it ({} MiB), {} render targets released in those passes ({} MiB), {} MiB of empty \
          heaps given back, {} changes that reset refused; heaps now: textures {} MiB ({} used), render targets {} MiB \
-         ({} used), buffers {} MiB ({} used)",
+         ({} used), buffers {} MiB ({} used){}",
         gib(f.target()),
         gib(f.budget),
         if f.budget < f.system { format!(" (WINMAC_METAL_GOVERNOR_GB; the system's {:.2})", gib(f.system)) } else { String::new() },
@@ -298,6 +347,7 @@ fn line(f: Figures, peak: u64, pruned: u64, counts: &[u64; COUNTS], pools: &supe
         mib(pools.rt_used),
         mib(pools.buf),
         mib(pools.buf_used),
+        extra,
     )
 }
 
