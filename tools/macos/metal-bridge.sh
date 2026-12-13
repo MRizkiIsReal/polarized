@@ -396,7 +396,7 @@ static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
 static _Atomic long long mem_wrap, mem_buf, mem_tex;
-static NSMutableArray<id<MTLHeap>> *tex_heaps, *rt_heaps, *buf_heaps;
+static NSMutableArray<id<MTLHeap>> *tex_heaps, *tex_heaps_small, *tex_heaps_large, *rt_heaps, *buf_heaps;
 static double pool_used;
 static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
 {
@@ -412,8 +412,11 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
 static _Atomic long long placed_heaps, placed_heap_bytes;
 static void say_memory(const char *when)
 {
-    int nt = 0, nr = 0, nb = 0;
-    double gt = pool_gib(tex_heaps, &nt), ut = pool_used, gr = pool_gib(rt_heaps, &nr), ur = pool_used, gb = pool_gib(buf_heaps, &nb), ub = pool_used;
+    int nt = 0, nts = 0, ntl = 0, nr = 0, nb = 0;
+    double gt = pool_gib(tex_heaps, &nt), ut = pool_used;
+    gt += pool_gib(tex_heaps_small, &nts); ut += pool_used; nt += nts;
+    gt += pool_gib(tex_heaps_large, &ntl); ut += pool_used; nt += ntl;
+    double gr = pool_gib(rt_heaps, &nr), ur = pool_used, gb = pool_gib(buf_heaps, &nb), ub = pool_used;
     fprintf(stderr, "winmac_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
     if (atomic_load(&placed_heaps))
@@ -8279,6 +8282,24 @@ static NSUInteger tex_heap_bytes(void)
     if (!v) { const char *e = getenv("WINMAC_METAL_TEX_HEAP_MB"); int mb = e ? atoi(e) : 16; v = (NSUInteger)(mb < 4 ? 4 : mb > 64 ? 64 : mb) << 20; }
     return v;
 }
+// WINMAC_METAL_SEG_HEAPS=1 (off unless set, adapted from VODKA 0.3.0 #1017):
+// segregates private textures into small (<=256 KiB -> 4 MiB heaps), medium
+// (<=4 MiB -> tex_heap_bytes()), and large (>4 MiB -> 32 MiB heaps) pools so
+// tiny long-lived textures do not pin large streamed mip heaps.
+static int seg_heaps_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_SEG_HEAPS");
+        on = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "winmac_metal: size-segregated texture heaps enabled (WINMAC_METAL_SEG_HEAPS=1)\n");
+    }
+    return on;
+}
+static const NSUInteger TEX_SMALL_MAX = 256ull << 10;
+static const NSUInteger TEX_SMALL_HEAP_BYTES = 4ull << 20;
+static const NSUInteger TEX_MED_MAX = 4ull << 20;
+static const NSUInteger TEX_LARGE_HEAP_BYTES = 32ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
@@ -8342,6 +8363,8 @@ static void prune_empty_tex_heaps(void)
     keep_heaps(keep);
     os_unfair_lock_lock(&tex_heap_lock);
     prune_heap_pool_locked(tex_heaps, keep[0]);
+    prune_heap_pool_locked(tex_heaps_small, keep[0]);
+    prune_heap_pool_locked(tex_heaps_large, keep[0]);
     prune_heap_pool_locked(rt_heaps, keep[1]);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
@@ -8357,8 +8380,28 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
-    NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : tex_heap_bytes();
+    NSMutableArray<id<MTLHeap>> *pool;
+    NSUInteger heap_bytes;
+    if (is_rt) {
+        pool = rt_heaps;
+        heap_bytes = RT_HEAP_BYTES;
+    } else if (seg_heaps_on()) {
+        if (sa.size <= TEX_SMALL_MAX) {
+            if (!tex_heaps_small) tex_heaps_small = [NSMutableArray new];
+            pool = tex_heaps_small;
+            heap_bytes = TEX_SMALL_HEAP_BYTES;
+        } else if (sa.size <= TEX_MED_MAX) {
+            pool = tex_heaps;
+            heap_bytes = tex_heap_bytes();
+        } else {
+            if (!tex_heaps_large) tex_heaps_large = [NSMutableArray new];
+            pool = tex_heaps_large;
+            heap_bytes = TEX_LARGE_HEAP_BYTES;
+        }
+    } else {
+        pool = tex_heaps;
+        heap_bytes = tex_heap_bytes();
+    }
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -8419,7 +8462,12 @@ static NTSTATUS memory(void *p)
             a->phys_footprint = self_phys_footprint();
             a->swap_used = system_swap_used();
             os_unfair_lock_lock(&tex_heap_lock);
+            u64 ts = 0, tsu = 0, tl = 0, tlu = 0;
             pool_bytes_locked(tex_heaps, &a->tex, &a->tex_used);
+            pool_bytes_locked(tex_heaps_small, &ts, &tsu);
+            pool_bytes_locked(tex_heaps_large, &tl, &tlu);
+            a->tex += ts + tl;
+            a->tex_used += tsu + tlu;
             pool_bytes_locked(rt_heaps, &a->rt, &a->rt_used);
             os_unfair_lock_unlock(&tex_heap_lock);
             os_unfair_lock_lock(&buf_heap_lock);
@@ -8634,8 +8682,21 @@ static NTSTATUS make_buffer_view(void *p)
 
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
-// physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+// physical-page sections. WINMAC_METAL_BUF_HEAP_MB overrides the slab size
+// (default 256, clamped 16..=256) to reduce fragmentation slack on 16 GB Macs.
+static NSUInteger buf_heap_bytes(void)
+{
+    static NSUInteger v;
+    if (!v) {
+        const char *e = getenv("WINMAC_METAL_BUF_HEAP_MB");
+        int mb = (e && e[0]) ? atoi(e) : 256;
+        if (mb < 16) mb = 16;
+        if (mb > 256) mb = 256;
+        if (mb != 256) fprintf(stderr, "winmac_metal: shared buffer heap slab size %d MiB (WINMAC_METAL_BUF_HEAP_MB)\n", mb);
+        v = (NSUInteger)mb << 20;
+    }
+    return v;
+}
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
@@ -8653,11 +8714,12 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
-        if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+        NSUInteger bh_bytes = buf_heap_bytes();
+        // Suballocate 64 KiB-multiple sections up to min(32 MiB, bh_bytes) from
+        // shared heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && a->len <= bh_bytes && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0 && sa.size <= bh_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 NSUInteger count = buf_heaps.count;
@@ -8679,7 +8741,7 @@ static NTSTATUS make_buffer(void *p)
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = bh_bytes;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);
