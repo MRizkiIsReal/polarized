@@ -19,7 +19,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use super::xasync::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER};
@@ -105,9 +105,10 @@ fn convolve_block(convolver: &mut convolve::Convolver, input: &[f32], output: &m
 
 struct DspJob {
     convolver: Arc<Mutex<Option<convolve::Convolver>>>,
+    spare: Arc<Mutex<Vec<Vec<f32>>>>,
     in_flight: Arc<(Mutex<u32>, Condvar)>,
     status: usize,
-    input: usize,
+    input: Vec<f32>,
     output: usize,
     samples: usize,
     frames: u32,
@@ -116,41 +117,50 @@ struct DspJob {
     ticket: u32,
 }
 
-fn dsp_worker() -> &'static mpsc::Sender<DspJob> {
-    static WORKER: OnceLock<mpsc::Sender<DspJob>> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<DspJob>();
-        let _ = std::thread::Builder::new()
-            .name("winmac DSP worker".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                super::apu::promote_audio_thread("dsp-worker");
-                while let Ok(job) = rx.recv() {
-                    run_dsp_job(&job);
-                    let (lock, cv) = &*job.in_flight;
-                    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        cv.notify_all();
+const DSP_WORKERS: usize = 2;
+static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(0);
+
+fn dsp_workers() -> &'static [mpsc::Sender<DspJob>] {
+    static WORKERS: OnceLock<Vec<mpsc::Sender<DspJob>>> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        let mut senders = Vec::with_capacity(DSP_WORKERS);
+        for idx in 0..DSP_WORKERS {
+            let (tx, rx) = mpsc::channel::<DspJob>();
+            let _ = std::thread::Builder::new()
+                .name(format!("winmac DSP worker {idx}"))
+                .spawn(move || {
+                    #[cfg(windows)]
+                    super::apu::promote_audio_thread("dsp-worker");
+                    while let Ok(job) = rx.recv() {
+                        let in_flight = Arc::clone(&job.in_flight);
+                        run_dsp_job(job);
+                        let (lock, cv) = &*in_flight;
+                        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *n -= 1;
+                        if *n == 0 {
+                            cv.notify_all();
+                        }
                     }
-                }
-            });
-        tx
+                });
+            senders.push(tx);
+        }
+        senders
     })
 }
 
-fn run_dsp_job(job: &DspJob) {
+fn run_dsp_job(job: DspJob) {
     let mut guard = job.convolver.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(convolver) = guard.as_mut() {
-        // SAFETY: title input/output buffers remain live until `status.completed` advances.
-        let (input, output) = unsafe {
-            (
-                std::slice::from_raw_parts(job.input as *const f32, job.samples),
-                std::slice::from_raw_parts_mut(job.output as *mut f32, job.samples),
-            )
-        };
-        convolve_block(convolver, input, output, job.frames, job.channels, job.gains);
+        // SAFETY: title output buffer remains live until `status.completed` advances.
+        let output = unsafe { std::slice::from_raw_parts_mut(job.output as *mut f32, job.samples) };
+        convolve_block(convolver, &job.input, output, job.frames, job.channels, job.gains);
     }
+    drop(guard);
+    let mut pool = job.spare.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 4 {
+        pool.push(job.input);
+    }
+    drop(pool);
     fence(Ordering::Release);
     // SAFETY: `Stream::status` stays allocated until `XDspDeactivate` drains `in_flight`.
     let status = unsafe { &mut *(job.status as *mut Status) };
@@ -163,11 +173,15 @@ fn run_dsp_job(job: &DspJob) {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    id: u32,
     frames: u32,
     channels: u32,
+    has_convolver: bool,
     status: Box<Status>,
     /// Set for a stream whose convolution is computed.
     convolver: Arc<Mutex<Option<convolve::Convolver>>>,
+    /// Reusable snapshot buffers for async DSP input blocks.
+    spare: Arc<Mutex<Vec<Vec<f32>>>>,
     /// Number of queued async DSP commands for this stream; `XDspDeactivate`
     /// waits until this reaches zero before dropping `status`.
     in_flight: Arc<(Mutex<u32>, Condvar)>,
@@ -282,10 +296,13 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let has_convolver = convolver.is_some();
     let new = Box::new(Stream {
         dsp,
+        id: NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed),
         frames: desc.frames,
         channels: desc.channels,
+        has_convolver,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -293,6 +310,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolver: Arc::new(Mutex::new(convolver)),
+        spare: Arc::new(Mutex::new(Vec::new())),
         in_flight: Arc::new((Mutex::new(0), Condvar::new())),
     });
     // SAFETY: checked non-null.
@@ -353,15 +371,21 @@ pub extern "system" fn XDspSubmitCommand(
     let samples = (stream.frames * stream.channels) as usize;
     let status_ptr = (&raw mut *stream.status) as usize;
     let next = stream.status.submitted.wrapping_add(1);
-    let has_convolver = stream
-        .convolver
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    if !command.output.is_null() && !command.input.is_null() && has_convolver {
+    if !command.output.is_null() && !command.input.is_null() && stream.has_convolver {
         #[cfg(windows)]
         let t0 = super::apu::audio_diag_on().then(std::time::Instant::now);
         if async_dsp_on() {
+            // Snapshot input block off the caller's scratch buffer before returning.
+            // SAFETY: title input buffer holds `samples` floats for this block.
+            let raw = unsafe { std::slice::from_raw_parts(command.input, samples) };
+            let mut input_copy = stream
+                .spare
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .unwrap_or_default();
+            input_copy.clear();
+            input_copy.extend_from_slice(raw);
             // SAFETY: volatile write visible to title polling threads.
             unsafe { std::ptr::write_volatile(&mut stream.status.submitted, next) };
             {
@@ -370,9 +394,10 @@ pub extern "system" fn XDspSubmitCommand(
             }
             let job = DspJob {
                 convolver: Arc::clone(&stream.convolver),
+                spare: Arc::clone(&stream.spare),
                 in_flight: Arc::clone(&stream.in_flight),
                 status: status_ptr,
-                input: command.input as usize,
+                input: input_copy,
                 output: command.output as usize,
                 samples,
                 frames: stream.frames,
@@ -380,7 +405,8 @@ pub extern "system" fn XDspSubmitCommand(
                 gains: command.gains,
                 ticket: next,
             };
-            let _ = dsp_worker().send(job);
+            let workers = dsp_workers();
+            let _ = workers[stream.id as usize % workers.len()].send(job);
             if !ticket.is_null() {
                 // SAFETY: optional out parameter.
                 unsafe { ticket.write(next) };
@@ -571,12 +597,15 @@ mod tests {
             result: S_OK,
         });
         let input: Vec<f32> = (0..0x400).map(|i| (i % 7) as f32 / 7.0).collect();
+        let expected_input = input.clone();
         let mut output = vec![0f32; 0x400];
+        let spare = Arc::new(Mutex::new(Vec::new()));
         let job = DspJob {
             convolver,
+            spare: Arc::clone(&spare),
             in_flight: Arc::clone(&in_flight),
             status: (&raw mut *status) as usize,
-            input: input.as_ptr() as usize,
+            input,
             output: output.as_mut_ptr() as usize,
             samples: 0x400,
             frames: 0x400,
@@ -585,7 +614,7 @@ mod tests {
             gains: [0.5, 0.5],
             ticket: 1,
         };
-        dsp_worker().send(job).unwrap();
+        dsp_workers()[0].send(job).unwrap();
         let (lock, cv) = &*in_flight;
         let mut n = lock.lock().unwrap();
         while *n > 0 {
@@ -593,8 +622,9 @@ mod tests {
         }
         assert_eq!(status.completed, 1);
         assert_eq!(status.result, S_OK);
+        assert_eq!(spare.lock().unwrap().len(), 1);
         for n in 2..0x400 {
-            let want = input[n - 2] * 0.5 * gain() * 0.5;
+            let want = expected_input[n - 2] * 0.5 * gain() * 0.5;
             assert!((output[n] - want).abs() < 1e-3, "sample {n}: {} vs {want}", output[n]);
         }
     }
