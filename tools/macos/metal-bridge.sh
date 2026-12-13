@@ -47,23 +47,26 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #import <QuartzCore/CAMetalLayer.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -159,6 +162,140 @@ static void save_archive_now(void)
         rename(tmp.UTF8String, archive_path.UTF8String);
     } else {
         unlink(tmp.UTF8String);
+    }
+}
+
+// Graceful SIGTERM cache flush: async-signal-safe self-pipe wakes a dedicated
+// thread that flushes the Metal binary archive before re-raising SIGTERM.
+static int term_pipe[2] = { -1, -1 };
+static struct sigaction prev_term_action;
+static void on_sigterm(int sig)
+{
+    (void)sig;
+    char b = 'T';
+    if (term_pipe[1] >= 0) (void)write(term_pipe[1], &b, 1);
+}
+static void *term_flush_worker(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("winmac-term-flush");
+    char b = 0;
+    if (term_pipe[0] >= 0 && read(term_pipe[0], &b, 1) > 0) {
+        save_archive_now();
+        sigaction(SIGTERM, &prev_term_action, NULL);
+        if (prev_term_action.sa_handler == SIG_IGN || prev_term_action.sa_handler == on_sigterm) {
+            signal(SIGTERM, SIG_DFL);
+        }
+        raise(SIGTERM);
+    }
+    return NULL;
+}
+static void init_term_flush(void)
+{
+    static int installed;
+    if (installed) return;
+    installed = 1;
+    atexit(save_archive_now);
+    if (pipe(term_pipe) == 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, term_flush_worker, NULL) == 0) {
+            pthread_detach(th);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = on_sigterm;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGTERM, &sa, &prev_term_action);
+        } else {
+            close(term_pipe[0]); close(term_pipe[1]);
+            term_pipe[0] = term_pipe[1] = -1;
+        }
+    }
+}
+
+// Fase 0 host memory/display telemetry (phys_footprint, swap, dispatch memory
+// pressure source, render/output resolution, contentsScale, upscaler, mvfg, WINMAC_SET).
+static _Atomic u64 host_pressure_level; // 0=normal, 1=warn, 2=critical
+static dispatch_source_t mem_pressure_src;
+static u64 swap_start_bytes;
+static _Atomic u64 telem_in_w, telem_in_h, telem_out_w, telem_out_h, telem_upscaler;
+static _Atomic u64 telem_scale_x100, telem_draw_w, telem_draw_h;
+
+static u64 system_swap_used(void)
+{
+    struct xsw_usage xsu;
+    size_t sz = sizeof(xsu);
+    memset(&xsu, 0, sizeof(xsu));
+    return sysctlbyname("vm.swapusage", &xsu, &sz, NULL, 0) == 0 ? (u64)xsu.xsu_used : 0;
+}
+
+static u64 self_phys_footprint(void)
+{
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        return (u64)info.phys_footprint;
+    return 0;
+}
+
+static u64 wine_family_phys_footprint(u64 self_fp)
+{
+    pid_t me = getpid();
+    uid_t my_uid = getuid();
+    int nbytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (nbytes <= 0) return self_fp;
+    int cap = nbytes / (int)sizeof(pid_t) + 32;
+    pid_t *pids = (pid_t *)malloc((size_t)cap * sizeof(pid_t));
+    if (!pids) return self_fp;
+    int got = proc_listpids(PROC_ALL_PIDS, 0, pids, cap * (int)sizeof(pid_t)) / (int)sizeof(pid_t);
+    u64 total = self_fp;
+    for (int i = 0; i < got; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0 || pid == me) continue;
+        struct proc_bsdshortinfo bsd;
+        if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &bsd, sizeof(bsd)) != (int)sizeof(bsd)) continue;
+        if (bsd.pbsi_uid != my_uid) continue;
+        char name[64];
+        memset(name, 0, sizeof(name));
+        proc_name(pid, name, sizeof(name));
+        if (strstr(name, "wineserver") || strstr(name, "winedevice") || strstr(name, "MTLCompilerServ")) {
+            struct rusage_info_v4 ri;
+            if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0)
+                total += (u64)ri.ri_phys_footprint;
+        }
+    }
+    free(pids);
+    return total;
+}
+
+static u64 query_pressure_sysctl(void)
+{
+    int lvl = 1;
+    size_t sz = sizeof(lvl);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &sz, NULL, 0) == 0) {
+        if (lvl >= 4) return 2;
+        if (lvl >= 2) return 1;
+    }
+    return 0;
+}
+
+static void init_host_telemetry(void)
+{
+    static int inited;
+    if (inited) return;
+    inited = 1;
+    swap_start_bytes = system_swap_used();
+    atomic_store(&host_pressure_level, query_pressure_sysctl());
+    mem_pressure_src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (mem_pressure_src) {
+        dispatch_source_set_event_handler(mem_pressure_src, ^{
+            unsigned long f = dispatch_source_get_data(mem_pressure_src);
+            u64 lvl = (f & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2 : (f & DISPATCH_MEMORYPRESSURE_WARN) ? 1 : 0;
+            atomic_store(&host_pressure_level, lvl);
+        });
+        dispatch_resume(mem_pressure_src);
     }
 }
 
@@ -287,6 +424,27 @@ static void say_memory(const char *when)
     fprintf(stderr, "winmac_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    u64 self_fp = self_phys_footprint();
+    u64 total_fp = wine_family_phys_footprint(self_fp);
+    u64 swap_now = system_swap_used();
+    double swap_delta_mb = ((double)swap_now - (double)swap_start_bytes) / 1048576.0;
+    u64 plvl = atomic_load(&host_pressure_level);
+    const char *pstr = plvl >= 2 ? "critical" : plvl == 1 ? "warn" : "normal";
+    u64 um = atomic_load(&telem_upscaler);
+    const char *ustr = um == 1 ? "metalfx-temporal" : um == 2 ? "metalfx-spatial" : um == 3 ? "bilinear" : "off";
+    int mv = mvfg_mode();
+    char fgbuf[16];
+    if (mv && mfx_fg_enabled) snprintf(fgbuf, sizeof(fgbuf), "mvfg%dx", mv);
+    else if (mfx_fg_enabled) snprintf(fgbuf, sizeof(fgbuf), "metalfx-fg");
+    else snprintf(fgbuf, sizeof(fgbuf), "off");
+    const char *set_env = getenv("WINMAC_SET");
+    double sc = (double)atomic_load(&telem_scale_x100) / 100.0;
+    fprintf(stderr, "winmac_metal: host telemetry: phys_footprint self %.0f MiB (wine+metal %.0f MiB), swap %.0f MiB (delta %+.0f MiB), pressure %s (%llu), render %llux%llu, output %llux%llu, drawable %llux%llu (scale %.2f), upscaler %s, fg %s, set %s\n",
+            self_fp / 1048576.0, total_fp / 1048576.0, swap_now / 1048576.0, swap_delta_mb, pstr, plvl,
+            (unsigned long long)atomic_load(&telem_in_w), (unsigned long long)atomic_load(&telem_in_h),
+            (unsigned long long)atomic_load(&telem_out_w), (unsigned long long)atomic_load(&telem_out_h),
+            (unsigned long long)atomic_load(&telem_draw_w), (unsigned long long)atomic_load(&telem_draw_h),
+            sc > 0.0 ? sc : 1.0, ustr, fgbuf, (set_env && set_env[0]) ? set_env : "none");
 }
 
 // WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
@@ -554,6 +712,8 @@ static NTSTATUS init(void *p)
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
             init_cache();
+            init_term_flush();
+            init_host_telemetry();
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -633,6 +793,7 @@ static CGSize fit_layer(void)
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
+        atomic_store(&telem_scale_x100, (u64)llround(scale * 100.0));
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
         // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
         // measure the cost of the present filters at the size of a bigger display.
@@ -642,6 +803,8 @@ static CGSize fit_layer(void)
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
             layer.drawableSize = pixels;
         size = layer.drawableSize;
+        atomic_store(&telem_draw_w, (u64)size.width);
+        atomic_store(&telem_draw_h, (u64)size.height);
     });
     return size;
 }
@@ -6820,6 +6983,11 @@ static NTSTATUS submit(void *p)
                 float cam_fov = as_float(o[14] & 0xffffffffull);
                 float cam_dt = as_float(o[14] >> 32);
                 int umode = (int)((uflags >> 18) & 3ull); // 0=temporal, 1=spatial, 2=bilinear
+                atomic_store_explicit(&telem_in_w, in_w, memory_order_relaxed);
+                atomic_store_explicit(&telem_in_h, in_h, memory_order_relaxed);
+                atomic_store_explicit(&telem_out_w, out_w, memory_order_relaxed);
+                atomic_store_explicit(&telem_out_h, out_h, memory_order_relaxed);
+                atomic_store_explicit(&telem_upscaler, (u64)(umode + 1), memory_order_relaxed);
                 int reset = (uflags & (1ull << 16)) != 0;
                 int enable_sharpen = (uflags & (1ull << 17)) != 0;
                 static int env_init = 0;
@@ -8226,7 +8394,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 // aims to stay under, 0 for none: above it the empty heaps of every pool are given back here and at every release.
 // With `detail` set the pools' sizes and what is used of them are counted too (a walk of every heap: the caller
 // asks for it once a minute). `pruned` is the bytes of empty heaps given back since the start.
-struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used; };
+struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used, wraps, pressure, phys_footprint, swap_used; };
 static void pool_bytes_locked(NSMutableArray<id<MTLHeap>> *pool, u64 *size, u64 *used)
 {
     u64 t = 0, u = 0;
@@ -8242,9 +8410,14 @@ static NTSTATUS memory(void *p)
         atomic_store(&governor_target, a->target);
         a->allocated = device.currentAllocatedSize;
         a->working_set = device.recommendedMaxWorkingSetSize;
+        long long w = atomic_load(&mem_wrap);
+        a->wraps = w > 0 ? (u64)w : 0;
+        a->pressure = atomic_load(&host_pressure_level);
         if (a->target && a->allocated > a->target) prune_empty_tex_heaps();
         a->pruned = atomic_load(&pruned_bytes);
         if (a->detail) {
+            a->phys_footprint = self_phys_footprint();
+            a->swap_used = system_swap_used();
             os_unfair_lock_lock(&tex_heap_lock);
             pool_bytes_locked(tex_heaps, &a->tex, &a->tex_used);
             pool_bytes_locked(rt_heaps, &a->rt, &a->rt_used);
@@ -8718,6 +8891,16 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// 24: flush the Metal binary archive synchronously before process exit.
+static NTSTATUS flush_cache(void *p)
+{
+    (void)p;
+    @autoreleasepool {
+        save_archive_now();
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -8743,6 +8926,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed,
     structure,
     poll_mouse,
+    flush_cache,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null

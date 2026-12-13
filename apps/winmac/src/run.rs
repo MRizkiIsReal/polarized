@@ -517,13 +517,32 @@ pub fn run(
     if let Some(line) = winmac_gpu::profile::start(titled) {
         println!("profile        {line}");
     }
+    // Flush early-pipelines list and Metal binary archive on console stop signals.
+    install_ctrl_flush();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    winmac_gpu::pipeline::save_pipeline_cache();
     println!("title exited with {code}");
     Ok(code)
+}
+
+#[cfg(windows)]
+fn install_ctrl_flush() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    extern "system" fn on_ctrl(_kind: u32) -> i32 {
+        winmac_gpu::pipeline::save_pipeline_cache();
+        0
+    }
+    // SAFETY: `on_ctrl` is a plain `extern "system"` callback registered for shutdown flushes.
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
 }
 
 #[cfg(windows)]

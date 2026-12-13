@@ -462,9 +462,11 @@ struct Presenting {
     /// When the next try for a layer may come, after a failed one.
     retry: Option<Instant>,
     failures: u32,
-    /// Since the last report: frames, CPU in our call, and the first frame's time.
+    /// Since the last report: frames, CPU in our call, present waits, submit time at window start, and the first frame's time.
     frames: u64,
     cpu_ns: u64,
+    waited_ns: u64,
+    submit_start_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
     /// The frame before's present, the longest frame and the frames longer
@@ -559,9 +561,17 @@ pub(crate) fn watch_hitches(dump: fn()) {
     });
 }
 
+/// Default frame hitch threshold (ms) for counting `hitches` in the frame summary
+/// when `WINMAC_METAL_HITCH_MS` is unset.
+const DEFAULT_HITCH_COUNT_MS: u64 = 50;
+
 fn hitch_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| std::env::var("WINMAC_METAL_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+fn hitch_count_ms(env_limit: u64) -> u64 {
+    if env_limit != 0 { env_limit } else { DEFAULT_HITCH_COUNT_MS }
 }
 
 /// How often the frame line is written.
@@ -615,6 +625,13 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::PollMouse, &mut a) };
         (a.ok != 0).then_some(a)
+    }
+
+    /// Flushes the Metal binary pipeline archive synchronously on shutdown.
+    pub(crate) fn flush_cache(&self) {
+        let mut dummy = 0u64;
+        // SAFETY: entry 24 takes an ignored pointer and flushes the Metal archive.
+        unsafe { self.bridge.call(Call::FlushCache, &mut dummy) };
     }
 
     /// The device's memory now (`governor`): `target` is what the layer
@@ -705,14 +722,23 @@ impl Metal {
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         LAST_PRESENT_NS.store(now.duration_since(epoch()).as_nanos().max(1) as u64, Ordering::Relaxed);
-        let since = *p.since.get_or_insert(now);
+        if p.since.is_none() {
+            p.submit_start_ns = SUBMIT_ALL_NS.load(Ordering::Relaxed);
+            p.since = Some(now);
+        }
+        let since = p.since.unwrap();
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        p.waited_ns += args.waited_ns;
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
             let limit = hitch_ms();
+            let count_limit = hitch_count_ms(limit);
+            if took >= count_limit * 1_000_000 {
+                p.hitches += 1;
+            }
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
                 let wraps = memory::counts().1;
@@ -726,7 +752,6 @@ impl Metal {
                     queue::upload_all_ns(),
                 ];
                 if took >= limit * 1_000_000 {
-                    p.hitches += 1;
                     let new: [u64; 4] = std::array::from_fn(|i| made[i].saturating_sub(p.before.0[i]));
                     let ms = |i: usize| clocks[i].saturating_sub(p.clocks[i]) as f64 / 1e6;
                     // What stood in the frame: the guard lock's waits are all
@@ -757,7 +782,13 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
-            let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let upload_ns = queue::take_upload_ns();
+            let upload_ms = upload_ns as f64 / 1e6 / frames;
+            let submit_now = SUBMIT_ALL_NS.load(Ordering::Relaxed);
+            let submit_ms = submit_now.saturating_sub(p.submit_start_ns) as f64 / 1e6 / frames;
+            let present_active_ms = p.cpu_ns.saturating_sub(p.waited_ns) as f64 / 1e6 / frames;
+            let cpu_ms = submit_ms + upload_ms + present_active_ms;
+            let present_wait_ms = p.waited_ns as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
             let (pinned, buried, grave) = memory::held();
             let (physical, physical_bytes) = crate::alias::metal_physical_live();
@@ -774,8 +805,10 @@ impl Metal {
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
                 gpu_ms = format_args!("{gpu_ms:.1}"),
+                cpu_ms = format_args!("{cpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
+                present_wait_ms = format_args!("{present_wait_ms:.2}"),
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
@@ -921,7 +954,7 @@ impl Metal {
                     "metal spans made as buffers since the last line (calls/MiB), by when the same physical pages were last spanned"
                 );
             }
-            (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.frames, p.cpu_ns, p.waited_ns, p.submit_start_ns, p.since) = (0, 0, 0, submit_now, Some(now));
             (p.worst_ns, p.hitches) = (0, 0);
         }
     }

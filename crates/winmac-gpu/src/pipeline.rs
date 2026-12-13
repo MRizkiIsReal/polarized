@@ -1382,6 +1382,9 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    if let Some(m) = crate::metal::metal() {
+        m.flush_cache();
+    }
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
