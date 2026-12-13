@@ -218,3 +218,81 @@ pub fn draw_scale(base: usize) {
     unsafe { winmac_hle::population::hold_detail(base + at, scale) };
     println!("draw distance  the world detail scale is held at {scale} of the title's own (WINMAC_DRAW_SCALE)");
 }
+
+/// Original `frame_upscaler_fsr_render_size` trampoline and active scale (`WINMAC_RENDER_SCALE`).
+static ORIG_FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static RENDER_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+extern "system" fn fsr_render_size_hook(
+    fsr: usize,
+    width: *mut i32,
+    height: *mut i32,
+    out_width: i32,
+    out_height: i32,
+) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    // SAFETY: trampoline stored by `winmac_loader::detour` before any title thread ran.
+    let original: Original = unsafe { std::mem::transmute(ORIG_FSR_RENDER_SIZE.load(Ordering::Acquire)) };
+    let ret = original(fsr, width, height, out_width, out_height);
+    let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
+    if width.is_null() || height.is_null() || out_width <= 0 || out_height <= 0 || !(scale > 0.0) {
+        return ret;
+    }
+    let (w, h) = winmac_game::hooks::scaled_render_size(out_width, out_height, scale);
+    // SAFETY: caller supplied writable pointers for the render size; `original` just wrote them.
+    unsafe {
+        width.write(w);
+        height.write(h);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            render_w = w,
+            render_h = h,
+            out_w = out_width,
+            out_h = out_height,
+            scale,
+            "WINMAC_RENDER_SCALE: internal render size applied"
+        );
+    });
+    h
+}
+
+/// `WINMAC_RENDER_SCALE`: detours `frame_upscaler_fsr_render_size` so the title
+/// renders at a 16-pixel-aligned fraction of output size (e.g. `0.55` -> `704x400`
+/// for `1280x720` MetalFX Temporal). Byte-verified before detouring; off unless set.
+pub fn render_scale(base: usize, series_s: bool) {
+    let val = std::env::var("WINMAC_RENDER_SCALE").ok();
+    let Some(scale) = winmac_game::hooks::parse_render_scale(val.as_deref(), series_s) else {
+        return;
+    };
+    let Some(f) = winmac_game::hooks::hooks().fsr_render_size else {
+        tracing::warn!("hook: none in the table (fsr_render_size): WINMAC_RENDER_SCALE does nothing");
+        return;
+    };
+    // SAFETY: image is mapped at `base`; compare expected entry bytes before writing.
+    let entry_now = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+    if entry_now != f.entry {
+        println!(
+            "render scale   not applied: frame_upscaler_fsr_render_size at title+{:#x} differs",
+            f.rva
+        );
+        return;
+    }
+    RENDER_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    // SAFETY: entry bytes verified above and no title thread runs yet.
+    match unsafe {
+        winmac_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fsr_render_size_hook as *const () as usize,
+            &ORIG_FSR_RENDER_SIZE,
+        )
+    } {
+        Ok(()) => println!(
+            "render scale   on: internal render scale {scale:.3} (16-px aligned, WINMAC_RENDER_SCALE)"
+        ),
+        Err(e) => println!("render scale   not applied: detour failed ({e})"),
+    }
+}

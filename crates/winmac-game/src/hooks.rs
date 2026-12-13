@@ -43,6 +43,10 @@ pub struct Hooks {
     /// Where the title's start-up stores its world detail distance scale, which the draw
     /// distance option holds (`winmac_hle::population`).
     pub detail_scale: Option<ScaleStore>,
+    /// `frame_upscaler_fsr_render_size(fsr, *mut w, *mut h, out_w, out_h) -> i32`:
+    /// decides the internal render size fed to the FidelityFX / MetalFX temporal
+    /// upscaler (`WINMAC_RENDER_SCALE`, ported from VODKA / larp).
+    pub fsr_render_size: Option<Function>,
 }
 
 /// The title's density getters. Each returns a `f32` multiplier in `xmm0`; a detour runs the
@@ -113,7 +117,61 @@ const HOOKS: Hooks = Hooks {
         ],
         displacement: 17,
     }),
+    // push r14, rsi, rdi, rbx.
+    fsr_render_size: Some(Function {
+        rva: 0x28E_F680,
+        entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+        rip_relative: &[],
+    }),
 };
+
+/// Parses `WINMAC_RENDER_SCALE` (`performance`, `balanced`, `quality`, or a
+/// factor in `0.50..=1.0`, or percentage like `55%`). On Series S, scales above
+/// the stock `2/3` are capped to `2/3` so the console render-target heap never
+/// overflows. Returns `None` when unset/off.
+pub fn parse_render_scale(value: Option<&str>, series_s: bool) -> Option<f32> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let scale = match raw.to_ascii_lowercase().as_str() {
+        "performance" | "perf" => 0.50_f32,
+        "balanced" => 0.58_f32,
+        "quality" => 2.0_f32 / 3.0_f32,
+        "native" => 1.0_f32,
+        s => {
+            if let Some(pct) = s.strip_suffix('%') {
+                pct.trim().parse::<f32>().ok()? / 100.0
+            } else {
+                s.parse::<f32>().ok()?
+            }
+        }
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let max_scale = if series_s { 2.0_f32 / 3.0_f32 } else { 1.0_f32 };
+    Some(scale.clamp(0.50, max_scale))
+}
+
+/// Computes a 16-pixel-tile-aligned internal render resolution from `(out_w, out_h)`
+/// and `scale`, matching the title's spatial filter / sixteenth-size tile grid.
+pub fn scaled_render_size(out_w: i32, out_h: i32, scale: f32) -> (i32, i32) {
+    const GRID: i32 = 16;
+    if out_w <= 0 || out_h <= 0 || !scale.is_finite() || scale <= 0.0 {
+        return (out_w, out_h);
+    }
+    let side = |out: i32, min_px: i32| {
+        if out <= GRID {
+            return out.max(1);
+        }
+        let max_tiles = (out / GRID).max(1);
+        let min_tiles = (min_px / GRID).min(max_tiles).max(1);
+        let tiles = ((f64::from(out) * f64::from(scale)) / f64::from(GRID)).round() as i32;
+        tiles.clamp(min_tiles, max_tiles) * GRID
+    };
+    (side(out_w, 320), side(out_h, 192))
+}
 
 /// The hooks. Each function's first instructions are compared before a detour is written, so they are
 /// placed only where the executable matches them.
@@ -160,5 +218,28 @@ mod tests {
             assert!(f.entry.len() >= 5, "a detour's jump needs five bytes");
             assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()));
         }
+    }
+
+    #[test]
+    fn render_scale_hook_and_tile_rounding() {
+        let f = hooks().fsr_render_size.expect("fsr_render_size hook");
+        assert!(f.entry.len() >= 5);
+        assert!(f.rip_relative.is_empty());
+
+        assert_eq!(parse_render_scale(None, true), None);
+        assert_eq!(parse_render_scale(Some("0"), true), None);
+        assert_eq!(parse_render_scale(Some("off"), true), None);
+        assert_eq!(parse_render_scale(Some("performance"), true), Some(0.50));
+        assert_eq!(parse_render_scale(Some("balanced"), true), Some(0.58));
+        assert_eq!(parse_render_scale(Some("55%"), true), Some(0.55));
+        // Series S caps at 2/3 to avoid render-target heap overflow.
+        assert!((parse_render_scale(Some("1.0"), true).unwrap() - (2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(parse_render_scale(Some("1.0"), false), Some(1.0));
+        assert_eq!(parse_render_scale(Some("0.2"), true), Some(0.50));
+
+        assert_eq!(scaled_render_size(1280, 720, 0.50), (640, 368));
+        assert_eq!(scaled_render_size(1280, 720, 0.55), (704, 400));
+        assert_eq!(scaled_render_size(1280, 720, 0.58), (736, 416));
+        assert_eq!(scaled_render_size(1280, 720, 2.0 / 3.0), (848, 480));
     }
 }
