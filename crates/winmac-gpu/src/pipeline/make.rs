@@ -359,11 +359,48 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
 }
 
+/// `WINMAC_PREWARM_SCREEN=1` (off unless set): pre-warm every screen-pass
+/// pipeline at creation time on the screen-pass worker queue so full-screen
+/// post/lighting passes are compiled before their first mid-gameplay draw.
+fn prewarm_screen_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_PREWARM_SCREEN");
+        if on {
+            tracing::info!("WINMAC_PREWARM_SCREEN=1: screen-pass pipelines pre-warm at creation");
+        }
+        on
+    })
+}
+
+/// `WINMAC_PIPELINE_WORKERS=<n>` (unset: default 2/3 cores): caps general
+/// pipeline compiler workers to limit `MTLCompilerService` memory spikes on
+/// 16 GB unified-memory systems.
+fn parse_pipeline_workers(value: Option<&str>, max_workers: usize) -> Option<usize> {
+    let n: usize = value?.trim().parse().ok()?;
+    (n > 0).then(|| n.clamp(1, max_workers))
+}
+
+fn pipeline_workers_override(max_workers: usize) -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let parsed = parse_pipeline_workers(std::env::var("WINMAC_PIPELINE_WORKERS").ok().as_deref(), max_workers);
+        if let Some(n) = parsed {
+            tracing::info!(workers = n, "WINMAC_PIPELINE_WORKERS: general pipeline compiler workers capped");
+        }
+        parsed
+    })
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// or if `WINMAC_PREWARM_SCREEN=1` and it is a screen pass.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none()
+        && !p.shaders.is_empty()
+        && (super::library::wanted_early(&p.key) || (p.screen && prewarm_screen_on()))
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);
     }
@@ -403,7 +440,14 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    WAITED_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    let ms = elapsed.as_millis() as u64;
+    if ms >= 50 {
+        let kind = if graphics { "graphics" } else { "compute" };
+        let made = p.made.get().is_some();
+        tracing::info!(kind, shaders = ?p.shaders, ms, made, "slow pipeline stall (>=50 ms)");
+    }
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -432,7 +476,7 @@ fn wait_long(p: &Pending) -> bool {
         screen::ran_out();
     }
     let ms = started.elapsed().as_millis() as u64;
-    if ms >= 100 {
+    if ms >= 50 {
         tracing::info!(shaders = ?p.shaders, ms, made, "waited for a screen-pass pipeline");
     }
     true
@@ -461,7 +505,8 @@ fn queue(p: Arc<Pending>, now: bool) {
             screen::WORKERS
         } else {
             let max_workers = if crate::metal::on() { 12 } else { 8 };
-            std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
+            pipeline_workers_override(max_workers)
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers)))
         };
         let name = if p.screen { "winmac-pipelines-screen" } else { "winmac-pipelines" };
         (0..n)
