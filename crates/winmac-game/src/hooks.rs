@@ -152,9 +152,14 @@ const HOOKS: Hooks = Hooks {
 
 /// Parses `WINMAC_RENDER_SCALE` (`performance`, `balanced`, `quality`, or a
 /// factor in `0.50..=1.0`, or percentage like `55%`). On Series S, scales above
-/// the stock `2/3` are capped to `2/3` so the console render-target heap never
-/// overflows. Returns `None` when unset/off.
+/// the stock `2/3` are capped to `2/3` unless `uncap` (`WINMAC_RENDER_SCALE_UNCAP=1`)
+/// is set; callers still clamp render area to the Series S stock pixel budget.
+/// Returns `None` when unset/off.
 pub fn parse_render_scale(value: Option<&str>, series_s: bool) -> Option<f32> {
+    parse_render_scale_opt(value, series_s, false)
+}
+
+pub fn parse_render_scale_opt(value: Option<&str>, series_s: bool, uncap: bool) -> Option<f32> {
     let raw = value?.trim();
     if raw.is_empty() || raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("default") {
         return None;
@@ -175,8 +180,26 @@ pub fn parse_render_scale(value: Option<&str>, series_s: bool) -> Option<f32> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    let max_scale = if series_s { 2.0_f32 / 3.0_f32 } else { 1.0_f32 };
+    let max_scale = if series_s && !uncap { 2.0_f32 / 3.0_f32 } else { 1.0_f32 };
     Some(scale.clamp(0.50, max_scale))
+}
+
+/// Stock Series S internal render pixel budget (`1707x960` at 1440p × 2/3):
+/// uncapped `WINMAC_RENDER_SCALE` on Series S never exceeds this area.
+pub const SERIES_S_MAX_RENDER_PIXELS: i64 = 1707 * 960;
+
+/// Computes a 16-pixel-tile-aligned internal render resolution from `(out_w, out_h)`
+/// and `scale`, matching the title's spatial filter / sixteenth-size tile grid.
+/// When `max_pixels > 0`, shrinks `scale` proportionally if needed to stay under budget.
+pub fn scaled_render_size_capped(out_w: i32, out_h: i32, scale: f32, max_pixels: i64) -> (i32, i32) {
+    let mut eff = scale;
+    if max_pixels > 0 && out_w > 0 && out_h > 0 {
+        let target_px = f64::from(out_w) * f64::from(out_h) * f64::from(scale) * f64::from(scale);
+        if target_px > max_pixels as f64 {
+            eff = ((max_pixels as f64 / (f64::from(out_w) * f64::from(out_h))).sqrt() as f32).min(scale);
+        }
+    }
+    scaled_render_size(out_w, out_h, eff)
 }
 
 /// Computes a 16-pixel-tile-aligned internal render resolution from `(out_w, out_h)`
@@ -266,6 +289,12 @@ mod tests {
         assert_eq!(scaled_render_size(1280, 720, 0.55), (704, 400));
         assert_eq!(scaled_render_size(1280, 720, 0.58), (736, 416));
         assert_eq!(scaled_render_size(1280, 720, 2.0 / 3.0), (848, 480));
+        assert_eq!(parse_render_scale_opt(Some("0.80"), true, true), Some(0.80));
+        assert_eq!(parse_render_scale_opt(Some("1.0"), true, true), Some(1.0));
+        assert_eq!(scaled_render_size_capped(1280, 720, 0.80, SERIES_S_MAX_RENDER_PIXELS), (1024, 576));
+        assert_eq!(scaled_render_size_capped(1280, 720, 1.00, SERIES_S_MAX_RENDER_PIXELS), (1280, 720));
+        let (w4k, h4k) = scaled_render_size_capped(3840, 2160, 1.00, SERIES_S_MAX_RENDER_PIXELS);
+        assert!(i64::from(w4k) * i64::from(h4k) <= SERIES_S_MAX_RENDER_PIXELS + 32_768);
     }
 
     #[test]

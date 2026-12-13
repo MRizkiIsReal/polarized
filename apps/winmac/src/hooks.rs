@@ -222,6 +222,7 @@ pub fn draw_scale(base: usize) {
 /// Original `frame_upscaler_fsr_render_size` trampoline and active scale (`WINMAC_RENDER_SCALE`).
 static ORIG_FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static RENDER_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RENDER_SCALE_MAX_PIXELS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 extern "system" fn fsr_render_size_hook(
     fsr: usize,
@@ -238,7 +239,8 @@ extern "system" fn fsr_render_size_hook(
     if width.is_null() || height.is_null() || out_width <= 0 || out_height <= 0 || !(scale > 0.0) {
         return ret;
     }
-    let (w, h) = winmac_game::hooks::scaled_render_size(out_width, out_height, scale);
+    let max_px = RENDER_SCALE_MAX_PIXELS.load(Ordering::Relaxed);
+    let (w, h) = winmac_game::hooks::scaled_render_size_capped(out_width, out_height, scale, max_px);
     // SAFETY: caller supplied writable pointers for the render size; `original` just wrote them.
     unsafe {
         width.write(w);
@@ -263,7 +265,9 @@ extern "system" fn fsr_render_size_hook(
 /// for `1280x720` MetalFX Temporal). Byte-verified before detouring; off unless set.
 pub fn render_scale(base: usize, series_s: bool) {
     let val = std::env::var("WINMAC_RENDER_SCALE").ok();
-    let Some(scale) = winmac_game::hooks::parse_render_scale(val.as_deref(), series_s) else {
+    let uncap = std::env::var("WINMAC_RENDER_SCALE_UNCAP")
+        .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false"));
+    let Some(scale) = winmac_game::hooks::parse_render_scale_opt(val.as_deref(), series_s, uncap) else {
         return;
     };
     let Some(f) = winmac_game::hooks::hooks().fsr_render_size else {
@@ -280,6 +284,10 @@ pub fn render_scale(base: usize, series_s: bool) {
         return;
     }
     RENDER_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    RENDER_SCALE_MAX_PIXELS.store(
+        if series_s { winmac_game::hooks::SERIES_S_MAX_RENDER_PIXELS } else { 0 },
+        Ordering::Relaxed,
+    );
     // SAFETY: entry bytes verified above and no title thread runs yet.
     match unsafe {
         winmac_loader::detour(
