@@ -796,6 +796,13 @@ static CGSize fit_layer(void)
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
+        static int mag_nearest = -1;
+        if (mag_nearest < 0) {
+            const char *mf = getenv("WINMAC_METAL_MAG_FILTER");
+            mag_nearest = mf && !strcasecmp(mf, "nearest");
+            if (mag_nearest) fprintf(stderr, "winmac_metal: CAMetalLayer magnificationFilter=nearest (WINMAC_METAL_MAG_FILTER=nearest)\n");
+        }
+        if (mag_nearest) layer.magnificationFilter = kCAFilterNearest;
         atomic_store(&telem_scale_x100, (u64)llround(scale * 100.0));
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
         // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
@@ -1616,33 +1623,62 @@ static int present_filter(void)
     }
     return present_filter_mode;
 }
+// WINMAC_METAL_ASPECT=fit (default off): draws the title's plane and overlay inside the largest centered
+// aspect-matched viewport of the drawable (pure black letterbox/pillarbox bars), eliminating stretch distortion
+// on 16:10 / MacBook notched displays.
+static int aspect_fit_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_ASPECT");
+        on = e && (!strcasecmp(e, "fit") || !strcmp(e, "1") || !strcasecmp(e, "letterbox"));
+        if (on) fprintf(stderr, "winmac_metal: aspect-preserving letterbox enabled (WINMAC_METAL_ASPECT=fit)\n");
+    }
+    return on;
+}
+static MTLViewport aspect_fit_viewport(NSUInteger sw, NSUInteger sh, NSUInteger dw, NSUInteger dh)
+{
+    if (!aspect_fit_on() || !sw || !sh || !dw || !dh)
+        return (MTLViewport){ 0.0, 0.0, (double)dw, (double)dh, 0.0, 1.0 };
+    double sx = (double)dw / (double)sw, sy = (double)dh / (double)sh;
+    double s = sx < sy ? sx : sy;
+    NSUInteger vw = (NSUInteger)llround((double)sw * s);
+    NSUInteger vh = (NSUInteger)llround((double)sh * s);
+    if (vw > dw) vw = dw;
+    if (vh > dh) vh = dh;
+    if (vw < dw && (vw & 1u) && vw > 2) vw--;
+    if (vh < dh && (vh & 1u) && vh > 2) vh--;
+    if (vw < 1) vw = 1;
+    if (vh < 1) vh = 1;
+    return (MTLViewport){ (double)((dw - vw) / 2), (double)((dh - vh) / 2), (double)vw, (double)vh, 0.0, 1.0 };
+}
 static id<MTLFXSpatialScaler> fx_scaler;
 static id<MTLTexture> fx_in, fx_out;
 static NSUInteger fx_iw, fx_ih, fx_ow, fx_oh;
 static MTLPixelFormat fx_ifmt, fx_ofmt;
 static int fx_failed;
-static id<MTLTexture> fx_prepare(id<MTLTexture> plane, id<MTLTexture> target)
+static id<MTLTexture> fx_prepare(id<MTLTexture> plane, NSUInteger out_w, NSUInteger out_h, MTLPixelFormat out_fmt)
 {
-    if (fx_failed || plane.width > target.width || plane.height > target.height) return nil;
-    if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == target.width && fx_oh == target.height &&
-        fx_ifmt == plane.pixelFormat && fx_ofmt == target.pixelFormat)
+    if (fx_failed || !out_w || !out_h || plane.width > out_w || plane.height > out_h) return nil;
+    if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == out_w && fx_oh == out_h &&
+        fx_ifmt == plane.pixelFormat && fx_ofmt == out_fmt)
         return fx_out;
     fx_scaler = nil; fx_in = nil; fx_out = nil;
     if (![MTLFXSpatialScalerDescriptor supportsDevice:device]) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler not supported here\n"); return nil; }
     MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
     d.inputWidth = plane.width; d.inputHeight = plane.height;
-    d.outputWidth = target.width; d.outputHeight = target.height;
-    d.colorTextureFormat = plane.pixelFormat; d.outputTextureFormat = target.pixelFormat;
+    d.outputWidth = out_w; d.outputHeight = out_h;
+    d.colorTextureFormat = plane.pixelFormat; d.outputTextureFormat = out_fmt;
     d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
     id<MTLFXSpatialScaler> s = [d newSpatialScalerWithDevice:device];
-    if (!s) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler refused %lux%lu format %lu -> %lux%lu format %lu\n", (unsigned long)plane.width, (unsigned long)plane.height, (unsigned long)plane.pixelFormat, (unsigned long)target.width, (unsigned long)target.height, (unsigned long)target.pixelFormat); return nil; }
+    if (!s) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler refused %lux%lu format %lu -> %lux%lu format %lu\n", (unsigned long)plane.width, (unsigned long)plane.height, (unsigned long)plane.pixelFormat, (unsigned long)out_w, (unsigned long)out_h, (unsigned long)out_fmt); return nil; }
     MTLTextureDescriptor *ti = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:plane.pixelFormat width:plane.width height:plane.height mipmapped:NO];
     ti.storageMode = MTLStorageModePrivate; ti.usage = s.colorTextureUsage | MTLTextureUsageShaderRead;
-    MTLTextureDescriptor *to = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:target.width height:target.height mipmapped:NO];
+    MTLTextureDescriptor *to = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt width:out_w height:out_h mipmapped:NO];
     to.storageMode = MTLStorageModePrivate; to.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
     fx_in = [device newTextureWithDescriptor:ti]; fx_out = [device newTextureWithDescriptor:to];
     if (!fx_in || !fx_out) { fx_failed = 1; fx_in = nil; fx_out = nil; return nil; }
-    fx_scaler = s; fx_iw = plane.width; fx_ih = plane.height; fx_ow = target.width; fx_oh = target.height; fx_ifmt = plane.pixelFormat; fx_ofmt = target.pixelFormat;
+    fx_scaler = s; fx_iw = plane.width; fx_ih = plane.height; fx_ow = out_w; fx_oh = out_h; fx_ifmt = plane.pixelFormat; fx_ofmt = out_fmt;
     fprintf(stderr, "winmac_metal: MetalFX spatial scaler %lux%lu -> %lux%lu\n", (unsigned long)fx_iw, (unsigned long)fx_ih, (unsigned long)fx_ow, (unsigned long)fx_oh);
     return fx_out;
 }
@@ -2212,8 +2248,21 @@ static void cap_note(u64 seq, unsigned white)
     if (alt) { int z = 0; atomic_compare_exchange_strong(&cap_state, &z, 1); }
 }
 // At the end of a present (frame `seq` presented): starts the capture when wanted, stops it two frames later.
+// Also supports on-demand capture via WINMAC_METAL_CAPTURE_AT=<frame> when WINMAC_METAL_CAPTURE=<dir> is set.
 static void cap_present(u64 seq)
 {
+    static long long cap_at = -2;
+    if (cap_at == -2) {
+        const char *e = getenv("WINMAC_METAL_CAPTURE_AT");
+        cap_at = (e && *e) ? atoll(e) : -1;
+    }
+    if (cap_at >= 0 && (long long)seq + 1 >= cap_at) {
+        const char *dir = getenv("WINMAC_METAL_CAPTURE");
+        if (dir && dir[0] == '/') {
+            int z = 0;
+            atomic_compare_exchange_strong(&cap_state, &z, 1);
+        }
+    }
     int st = atomic_load(&cap_state);
     if (st == 1) {
         const char *dir = getenv("WINMAC_METAL_CAPTURE");
@@ -3374,7 +3423,11 @@ static void mvfg_compose(id<MTLCommandBuffer> commands, id<MTLTexture> plane, id
 {
     id<MTLRenderPipelineState> pipeline = plane ? make_present_pipeline() : nil;
     int filter = pipeline ? present_filter() : 0;
-    id<MTLTexture> scaled = (filter == 2 && pipeline) ? fx_prepare(plane, dst) : nil;
+    MTLViewport vp = plane ? aspect_fit_viewport(plane.width, plane.height, dst.width, dst.height)
+                           : (MTLViewport){ 0.0, 0.0, (double)dst.width, (double)dst.height, 0.0, 1.0 };
+    int letterboxed = plane && ((NSUInteger)vp.width < dst.width || (NSUInteger)vp.height < dst.height);
+    id<MTLTexture> scaled = (filter == 2 && pipeline)
+        ? fx_prepare(plane, (NSUInteger)vp.width, (NSUInteger)vp.height, dst.pixelFormat) : nil;
     if (scaled) {
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         [blit waitForFence:fence];
@@ -3389,7 +3442,8 @@ static void mvfg_compose(id<MTLCommandBuffer> commands, id<MTLTexture> plane, id
     pass.colorAttachments[0].texture = dst;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     if (pipeline) {
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].loadAction = letterboxed ? MTLLoadActionClear : MTLLoadActionDontCare;
+        if (letterboxed) pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
     } else {
         double f = (double)(a->frame % 240) / 240.0;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -3398,6 +3452,7 @@ static void mvfg_compose(id<MTLCommandBuffer> commands, id<MTLTexture> plane, id
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
     if (pipeline) {
+        if (letterboxed) [encoder setViewport:vp];
         [encoder setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
         [encoder setFragmentTexture:scaled ?: plane atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3405,6 +3460,10 @@ static void mvfg_compose(id<MTLCommandBuffer> commands, id<MTLTexture> plane, id
             [encoder setRenderPipelineState:overlay_pipeline];
             [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        if (letterboxed) {
+            MTLViewport full = { 0.0, 0.0, (double)dst.width, (double)dst.height, 0.0, 1.0 };
+            [encoder setViewport:full];
         }
     }
     if (fps_overlay_enabled() && fps_hud_pipeline && (real || fg_hud_saved)) {
@@ -3591,7 +3650,12 @@ static void present_mvfg(struct present_args *a, u64 start, u64 asked)
                 (unsigned long long)mvfg_dropped, mvfg_base * 1e3, job.hold[0] * 1e3, job.hold[1] * 1e3, job.hold[2] * 1e3,
                 hz, atomic_exchange(&mvfg_gpu_ns, 0) / 600.0 / 1e6);
     // After the batch is handed over, so the hold never delays its presentation.
-    if (llseq) ll_hold(llseq);
+    // Count low-latency hold in waited_ns so cpu_ms reflects active CPU work.
+    if (llseq) {
+        u64 ll_t0 = now_ns();
+        ll_hold(llseq);
+        a->waited_ns += now_ns() - ll_t0;
+    }
     a->width = dw;
     a->height = dh;
     a->cpu_ns = now_ns() - start;
@@ -3782,12 +3846,16 @@ static NTSTATUS present(void *p)
                                 }
 
                                 id<MTLTexture> itarget = drawable_interp.texture;
+                                MTLViewport ivp = aspect_fit_viewport(out_c.width, out_c.height, itarget.width, itarget.height);
+                                int iletter = (NSUInteger)ivp.width < itarget.width || (NSUInteger)ivp.height < itarget.height;
                                 MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
                                 ipass.colorAttachments[0].texture = itarget;
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                                ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                                ipass.colorAttachments[0].loadAction = iletter ? MTLLoadActionClear : MTLLoadActionDontCare;
+                                if (iletter) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
+                                if (iletter) [ienc setViewport:ivp];
                                 [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
                                 [ienc setFragmentTexture:out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3795,6 +3863,10 @@ static NTSTATUS present(void *p)
                                     [ienc setRenderPipelineState:overlay_pipeline];
                                     [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                }
+                                if (iletter) {
+                                    MTLViewport ifull = { 0.0, 0.0, (double)itarget.width, (double)itarget.height, 0.0, 1.0 };
+                                    [ienc setViewport:ifull];
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
                                 if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved) {
@@ -3878,7 +3950,15 @@ static NTSTATUS present(void *p)
             [sblit endEncoding];
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
-        id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target) : nil;
+        MTLViewport pvp = plane ? aspect_fit_viewport(plane.width, plane.height, target.width, target.height)
+                                : (MTLViewport){ 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
+        int pletter = plane && ((NSUInteger)pvp.width < target.width || (NSUInteger)pvp.height < target.height);
+        if (pletter) {
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        }
+        id<MTLTexture> scaled = (filter == 2 && plane)
+            ? fx_prepare(plane, (NSUInteger)pvp.width, (NSUInteger)pvp.height, target.pixelFormat) : nil;
         if (scaled) {
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
             [blit waitForFence:fence];
@@ -3894,6 +3974,7 @@ static NTSTATUS present(void *p)
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (pipeline) {
+            if (pletter) [encoder setViewport:pvp];
             [encoder setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
             [encoder setFragmentTexture:scaled ?: plane atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3901,6 +3982,10 @@ static NTSTATUS present(void *p)
                 [encoder setRenderPipelineState:overlay_pipeline];
                 [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            if (pletter) {
+                MTLViewport full = { 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 };
+                [encoder setViewport:full];
             }
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
@@ -3933,7 +4018,11 @@ static NTSTATUS present(void *p)
         [commands commit];
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
-        if (llseq) ll_hold(llseq);
+        if (llseq) {
+            u64 ll_t0 = now_ns();
+            ll_hold(llseq);
+            a->waited_ns += now_ns() - ll_t0;
+        }
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
@@ -5645,6 +5734,48 @@ static const char *AMBIENT_SOURCE =
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(CX, CY)), size, s.near_z, s.tan_y);\n"
     "    cells[CELLS + 1u + at.y * CX + at.x] = float4(p, p.z * p.z);\n"
     "}\n"
+    "#ifdef AMBIENT_FAST\n"
+    "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
+    "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
+    "                           uint2 at [[thread_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]]) {\n"
+    "    threadgroup float4 t_pos[64];\n"
+    "    threadgroup float3 t_rad[64];\n"
+    "    const bool valid = (at.x < PX && at.y < PY);\n"
+    "    float2 size = float2(s.width, s.height);\n"
+    "    float3 p = valid ? seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y) : float3(0.0f);\n"
+    "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
+    "    float whole = 0.0f;\n"
+    "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
+    "    uint tid = lid.y * 8u + lid.x;\n"
+    "    for (uint base = 0u; base < CELLS; base += 64u) {\n"
+    "        for (uint k = 0u; k < 4u; k++) {\n"
+    "            uint idx = tid + k * 16u;\n"
+    "            t_pos[idx] = cells[CELLS + 1u + base + idx];\n"
+    "            t_rad[idx] = cells[base + idx].xyz;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (valid) {\n"
+    "            for (uint j = 0u; j < 64u; j++) {\n"
+    "                float4 c = t_pos[j];\n"
+    "                float3 L = t_rad[j];\n"
+    "                float3 d = c.xyz - p;\n"
+    "                float dd = dot(d, d);\n"
+    "                float w = c.w / (dd + r2);\n"
+    "                float3 wdir = (w * rsqrt(dd + 0.25f * r2)) * d;\n"
+    "                whole += w; toward += wdir; light += w * L;\n"
+    "                red += L.x * wdir; green += L.y * wdir; blue += L.z * wdir;\n"
+    "            }\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    if (!valid) return;\n"
+    "    whole = max(whole, 1e-6f); light /= whole; toward /= whole;\n"
+    "    uint at0 = (at.y * PX + at.x) * 3u;\n"
+    "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
+    "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
+    "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
+    "}\n"
+    "#else\n"
     "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
     "                           uint2 at [[thread_position_in_grid]]) {\n"
@@ -5670,6 +5801,7 @@ static const char *AMBIENT_SOURCE =
     "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
     "}\n"
+    "#endif\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
@@ -5782,6 +5914,11 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         // from the title's images stays in the running mean and lights nothing.
         MTLCompileOptions *co = [MTLCompileOptions new];
         co.mathMode = MTLMathModeSafe;
+        const char *af = getenv("WINMAC_AMBIENT_FAST");
+        if (af && *af && strcmp(af, "0") != 0) {
+            co.preprocessorMacros = @{ @"AMBIENT_FAST": @1 };
+            fprintf(stderr, "winmac_metal: threadgroup-tiled ambient_gather enabled (WINMAC_AMBIENT_FAST=1)\n");
+        }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
