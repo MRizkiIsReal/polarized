@@ -173,6 +173,22 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// Lock-free check for whether `at` lies inside the pager arena or its
+/// mirrored GPU window (`WINDOW_B`). Safe to call from a VEH handler.
+#[cfg(windows)]
+pub(crate) fn owns_data_address(at: usize) -> bool {
+    let size = ARENA[1].load(Relaxed);
+    if size == 0 {
+        return false;
+    }
+    let base = ARENA[0].load(Relaxed);
+    if at >= base && at - base < size {
+        return true;
+    }
+    let b = WINDOW_B.load(Relaxed);
+    b != 0 && at >= b && at - b < size
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `budget` the pool budget the launch
 /// asked for in place of the title's ([`lower_budget`]). Call before the

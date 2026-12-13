@@ -443,6 +443,7 @@ fn protect_pages_by_stripe(
         let seq = OPENED_SEQ.load(Ordering::Acquire);
         let (succeeded, unmapped_local) = protect_ro_runs(&to_guard);
         let mut guarded_local = Vec::with_capacity(succeeded.len());
+        let mut reopen_local = Vec::new();
         if !succeeded.is_empty() {
             let mut g = guards();
             let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
@@ -454,8 +455,14 @@ fn protect_pages_by_stripe(
                         g.vetted.insert(p, end);
                     }
                     guarded_local.push(p);
+                } else {
+                    // Do not leave trailing 4 KiB subpages PAGE_READONLY if subpage 0 opened.
+                    reopen_local.push(p);
                 }
             }
+        }
+        if !reopen_local.is_empty() {
+            protect_rw_runs(&reopen_local);
         }
         taken.extend(already);
         taken.extend(guarded_local);
@@ -526,19 +533,27 @@ fn protect_and_clear_by_stripe(
         };
         if !succeeded.is_empty() {
             // Publish newly guarded pages and run `on_taken` in one `GUARDS` hold.
-            let mut g = guards();
-            let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
-            for &(p, end) in &succeeded {
-                if !opened_raced || read_only(p * PAGE) {
-                    g.protected.insert(p);
-                    g.exempt.remove(&p);
-                    if vetted {
-                        g.vetted.insert(p, end);
+            let mut reopen_local = Vec::new();
+            {
+                let mut g = guards();
+                let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
+                for &(p, end) in &succeeded {
+                    if !opened_raced || read_only(p * PAGE) {
+                        g.protected.insert(p);
+                        g.exempt.remove(&p);
+                        if vetted {
+                            g.vetted.insert(p, end);
+                        }
+                        stripe_taken.push(p);
+                    } else {
+                        reopen_local.push(p);
                     }
-                    stripe_taken.push(p);
                 }
+                filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
             }
-            filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
+            if !reopen_local.is_empty() {
+                protect_rw_runs(&reopen_local);
+            }
         } else if !stripe_taken.is_empty() {
             let g = if OPENED.load(Ordering::Acquire) { Look::Sole(guards()) } else { guards_read() };
             filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
@@ -677,12 +692,26 @@ pub(super) fn title_memory_remapped_striped(at: usize, len: usize) {
             || g.vetted.range(first..last).next().is_some()
             || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && g.open.range(first..last).next().is_some())
     };
-    if crate::nmt_copies::locks() && !touches(&guards_read()) {
+    let any_protecting = || {
+        let overlapped = stripe_mask_for_ranges(&[(first, last)]);
+        for (wi, &w) in overlapped.iter().enumerate() {
+            let mut rem = w;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                if PROTECTING_STRIPES[wi * 64 + bit].load(Ordering::Acquire) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if crate::nmt_copies::locks() && !touches(&guards_read()) && !any_protecting() {
         return;
     }
     let (need_open_mask, orphan_free) = {
         let mut g = guards();
-        if !touches(&g) {
+        if !touches(&g) && !any_protecting() {
             return;
         }
         // What it showed is gone already: nothing to keep.
@@ -1782,9 +1811,28 @@ fn read_ahead() -> bool {
     })
 }
 
+/// `WINMAC_WATCH_RECOVER=1` (off by default): recovers an orphaned
+/// `PAGE_READONLY` write fault inside the pager's own RW data arena instead
+/// of letting the title crash with `0xc0000005`. Pre-read before any fault.
+fn watch_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_WATCH_RECOVER");
+        if on {
+            tracing::info!("WINMAC_WATCH_RECOVER=1: orphaned PAGE_READONLY write faults inside pager arena are recovered");
+        }
+        on
+    })
+}
+
+/// Count of orphaned `PAGE_READONLY` pager-arena faults recovered under
+/// `WINMAC_WATCH_RECOVER=1`.
+pub(super) static ORPHAN_RECOVERED: AtomicU64 = AtomicU64::new(0);
+
 /// The stripes' switches are read where the handler is installed, not in it.
 pub(super) fn read_switches() {
     read_ahead();
+    watch_recover();
 }
 
 /// The read-ahead: after block `page` left the guard set at
@@ -1981,6 +2029,19 @@ pub(super) fn fault_striped(at: usize, from: usize) -> i32 {
     // The stripe is held across the look: no take on it can guard the block
     // again before this sees that another thread opened it.
     let is_writable = writable(at);
+    if !is_writable && watch_recover() && read_only(at) && crate::pager::owns_data_address(at) {
+        protect_rw_raw(page, page + 1);
+        {
+            let mut g = guards();
+            g.unprotect(page);
+            mark_changed_with_aliases(&mut g, page, page + 1, false);
+        }
+        note_opened(page);
+        ORPHAN_RECOVERED.fetch_add(1, Ordering::Relaxed);
+        drop(stripe);
+        fault(0);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     drop(stripe);
     if is_writable {
         fault(1);

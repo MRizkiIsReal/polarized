@@ -1659,9 +1659,11 @@ pub(crate) fn subpages_line(frames: f64) -> Option<String> {
     }
     let [opened, again] = SUB_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     let now = guards_read().exempt.len();
+    let recovered = striped::ORPHAN_RECOVERED.load(Ordering::Relaxed);
+    let extra = if recovered > 0 { format!("; orphan guards recovered {recovered}") } else { String::new() };
     Some(format!(
         "guarded blocks' pages (WINMAC_WATCH_SUBPAGES): {opened:.1} write faults a frame opened one 4 KiB page no tracker's bytes lie on, \
-         {again:.1} such pages a frame guarded again for a new tracker or address; {now} guarded blocks have such pages now"
+         {again:.1} such pages a frame guarded again for a new tracker or address; {now} guarded blocks have such pages now{extra}"
     ))
 }
 
