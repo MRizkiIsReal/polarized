@@ -756,6 +756,59 @@ fn conservative_hiz(container: &[u8]) -> bool {
         && blake3::hash(container).to_hex().starts_with(BUILD)
 }
 
+/// Optional post-processing shader strips (`WINMAC_VIGNETTE=0`,
+/// `WINMAC_DARK_EDGES=0`, `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_HEAT_HAZE=0`;
+/// all kept by default). Only shaders matched by `postfx_strips_for` get
+/// distinct cache keys, so unrelated cache entries stay untouched.
+fn postfx_asked() -> winmac_shader::emit::Strips {
+    static ASKED: OnceLock<winmac_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let off = |name| {
+            std::env::var(name).is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+        };
+        let asked = winmac_shader::emit::Strips {
+            vignette: off("WINMAC_VIGNETTE"),
+            gradient: off("WINMAC_DARK_EDGES"),
+            dof: off("WINMAC_DEPTH_OF_FIELD"),
+            heat_haze: off("WINMAC_HEAT_HAZE"),
+        };
+        if asked.any() {
+            tracing::info!(
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                depth_of_field = !asked.dof,
+                heat_haze = !asked.heat_haze,
+                "postfx shader strips enabled"
+            );
+        }
+        asked
+    })
+}
+
+fn postfx_strips(container: &[u8]) -> winmac_shader::emit::Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return winmac_shader::emit::Strips::default();
+    }
+    winmac_shader::emit::postfx_strips_for(container, asked)
+}
+
+fn postfx_key(build: [u8; 32], strips: winmac_shader::emit::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return build;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&build);
+    h.update(b"postfx strips");
+    h.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    *h.finalize().as_bytes()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
@@ -785,8 +838,6 @@ pub(crate) fn host_shader_with(
         options.frame_seconds_at =
             crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
-    let translate =
-        |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
     // A program `WINMAC_SHADER_REPLACE` names: its translation under a key of its own, with its
     // replacement's bytes in it (`crate::shader_replace::cache_key`); unset, the key is as before.
@@ -796,7 +847,20 @@ pub(crate) fn host_shader_with(
         h.update(&replacement);
         *h.finalize().as_bytes()
     });
+    let strips = if replaced.is_some() {
+        winmac_shader::emit::Strips::default()
+    } else {
+        postfx_strips(container)
+    };
+    let translate = |c: &[u8]| {
+        winmac_shader::emit::with_postfx_strips(strips, || {
+            winmac_shader::emit::translate_with(c, options)
+        })
+        .map_err(|e| e.to_string())
+    };
     let build = replaced.as_ref().unwrap_or(build);
+    let stripped = strips.any().then(|| postfx_key(*build, strips));
+    let build = stripped.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
@@ -1740,5 +1804,20 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    #[test]
+    fn postfx_key_preserves_unstripped_and_distinguishes_strips() {
+        let base = [0x42u8; 32];
+        let none = winmac_shader::emit::Strips::default();
+        assert_eq!(postfx_key(base, none), base);
+        let haze = winmac_shader::emit::Strips {
+            heat_haze: true,
+            ..none
+        };
+        let dof = winmac_shader::emit::Strips { dof: true, ..none };
+        assert_ne!(postfx_key(base, haze), base);
+        assert_ne!(postfx_key(base, dof), base);
+        assert_ne!(postfx_key(base, haze), postfx_key(base, dof));
     }
 }
