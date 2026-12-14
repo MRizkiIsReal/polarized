@@ -1668,7 +1668,7 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
         return None;
     }
     let view_format = if described && format != 0 && !format::has_depth(t.format) {
-        format::pixel(crate::resource::pc_format(format))
+        format::target(crate::resource::pc_format(format))
     } else {
         t.format
     };
@@ -3334,7 +3334,8 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
-                if !plain(&to) {
+                // Texels of another size than memory's (a B4G4R4A4 target made RGBA8) cannot be moved as they are.
+                if !plain(&to) || !format::holds_title_texels(to.format, f.format) {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
@@ -3376,7 +3377,8 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, at, size) else { return false };
-                if !plain(&from) {
+                // As for uploads: Metal would write its larger texels past the rows memory has.
+                if !plain(&from) || !format::holds_title_texels(from.format, f.format) {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
