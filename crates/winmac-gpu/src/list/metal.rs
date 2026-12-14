@@ -3075,7 +3075,11 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
     });
 }
 
-/// Resolves and unordered clears: dropped for now, counted.
+/// A copy cannot address the stencil plane or a level omitted by this allocation.
+fn copy_level(plane: u32, level: u32, dropped: u32) -> Option<u32> {
+    if plane != 0 { return None; }
+    level.checked_sub(dropped)
+}
 
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
@@ -3105,7 +3109,8 @@ fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32
             tracing::warn!(n, level, drop = t.drop, width = t.width, height = t.height, format = desc.format, "metal: a copy names a mip level that MIP_DROP left out");
         }
     }
-    (plane == 0 && level >= t.drop).then_some((t.clone(), level - t.drop, slice, desc.format))
+    let kept = copy_level(plane, level, t.drop)?;
+    Some((t, kept, slice, desc.format))
 }
 
 /// A level's size in texels (and depth, for a 3D texture).
@@ -3891,6 +3896,14 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn copies_reject_missing_mips_before_subtracting() {
+        assert_eq!(copy_level(0, 0, 1), None);
+        assert_eq!(copy_level(0, 2, 2), Some(0));
+        assert_eq!(copy_level(0, 3, 2), Some(1));
+        assert_eq!(copy_level(1, 1, 0), None);
+    }
 
     #[test]
     fn stage_constants_keep_offsets_and_clear_reused_words() {
