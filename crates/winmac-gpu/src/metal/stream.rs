@@ -228,8 +228,8 @@ pub(crate) struct Stream {
     last_op: usize,
     /// The argument unit the last command kept.
     last_kept: usize,
-    /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
-    last_barrier: bool,
+    /// Scope bitmask of consecutive barriers already emitted (1=buf, 2=tex, 3=both).
+    last_barrier_scope: u8,
 }
 
 impl Stream {
@@ -237,7 +237,9 @@ impl Stream {
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
-        self.last_barrier = matches!(kind, Kind::Barrier);
+        if !matches!(kind, Kind::Barrier) {
+            self.last_barrier_scope = 0;
+        }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -414,9 +416,26 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        if !self.last_barrier {
-            self.push(Kind::Barrier, &[]);
+        self.barrier_scoped(3);
+    }
+
+    /// Scoped memory barrier (1 = buffers only, 2 = textures only, 3 = both).
+    pub(crate) fn barrier_scoped(&mut self, scope: u64) {
+        let mask = match scope & 3 {
+            1 => 1u8,
+            2 => 2u8,
+            _ => 3u8,
+        };
+        let need = mask & !self.last_barrier_scope;
+        if need == 0 {
+            return;
         }
+        if need == 3 {
+            self.push(Kind::Barrier, &[]);
+        } else {
+            self.push(Kind::Barrier, &[u64::from(need)]);
+        }
+        self.last_barrier_scope |= need;
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {

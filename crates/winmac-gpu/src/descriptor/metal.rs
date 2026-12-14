@@ -82,6 +82,9 @@ struct SlotMeta {
     wrap_id: u64,
     null_view: u64,
     missed_va: u64,
+    /// Console memory address of an unwritten render/depth/UAV target whose
+    /// read-only SRV deferred `MTLTexture` allocation (`WINMAC_LAZY_TARGETS=1`).
+    lazy_target_mem: usize,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     /// The first level of `texture`'s view, 3 for that or coarser.
     level: u8,
@@ -1203,6 +1206,7 @@ impl MetalHeap {
         let mut meta = SlotMeta::default();
         let epoch_before = crate::metal::memory::wrap_epoch();
         let move_before = crate::metal::memory::move_epoch();
+        let target_epoch_before = crate::metal::texture::target_made_epoch();
         // The slot stops showing its texture before the new entry is made, so
         // that a texture this slot alone showed from a finer level can be
         // made smaller for it (`WINMAC_METAL_TEX_VIEW_LEVELS`).
@@ -1276,6 +1280,7 @@ impl MetalHeap {
             && self.cacheable(generation)
             && wrap_id == 0
             && meta.missed_va == 0
+            && meta.lazy_target_mem == 0
             && new_texback.is_none()
             && !revisit
             && (meta.cache_owner.is_some() || meta.cache_sampler))
@@ -1399,6 +1404,16 @@ impl MetalHeap {
                     && crate::metal::memory::translate(meta.missed_va, 1).is_some()
             };
             if retry_now {
+                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            } else {
+                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+            }
+        } else if meta.lazy_target_mem != 0 {
+            let heap_addr = self as *const MetalHeap as usize;
+            note_lazy_target_slot(meta.lazy_target_mem, heap_addr, index);
+            if crate::metal::texture::target_made_epoch() != target_epoch_before {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                 self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
                 self.forgotten_epoch.store(u64::MAX, Ordering::Release);
@@ -1868,6 +1883,81 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
+/// Descriptor slots holding a read-only SRV of an unwritten render/depth/UAV
+/// target (`WINMAC_LAZY_TARGETS=1`), woken by [`wake_lazy_target`] when a
+/// writer allocates the target (adapted from macbox-gdk).
+static LAZY_TARGET_WAITS: Mutex<Option<HashMap<usize, Vec<(usize, u32)>>>> = Mutex::new(None);
+static LAZY_TARGET_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_lazy_target_slot(mem: usize, heap: usize, slot: u32) {
+    if mem == 0 {
+        return;
+    }
+    let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let list = map.entry(mem).or_default();
+    if !list.contains(&(heap, slot)) {
+        list.push((heap, slot));
+        LAZY_TARGET_WAITS_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn wake_lazy_target(mem: usize) {
+    if mem == 0 || LAZY_TARGET_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let woken = {
+        let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return };
+        match map.remove(&mem) {
+            Some(list) => {
+                LAZY_TARGET_WAITS_COUNT.fetch_sub(list.len(), Ordering::Release);
+                list
+            }
+            None => return,
+        }
+    };
+    if woken.is_empty() {
+        return;
+    }
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
+    for (heap, slot) in woken {
+        by_heap.entry(heap).or_default().push(slot);
+    }
+    for (heap, slots) in by_heap {
+        let Some(h) = heaps.get(&heap) else { continue };
+        for &slot in &slots {
+            if (slot as usize) < h.keys.len() {
+                h.keys[slot as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            }
+        }
+        h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&slots);
+        h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+    }
+}
+
+fn forget_lazy_target_heap(heap: usize) {
+    if LAZY_TARGET_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    let mut removed = 0usize;
+    map.retain(|_, list| {
+        let before = list.len();
+        list.retain(|&(h, _)| h != heap);
+        removed += before - list.len();
+        !list.is_empty()
+    });
+    if removed > 0 {
+        LAZY_TARGET_WAITS_COUNT.fetch_sub(removed, Ordering::Release);
+    }
+}
+
 /// `WINMAC_METAL_LATE_ENTRIES=1`: a slot that
 /// newly views a copy waiting for its upload, or one bound again whose
 /// memory may have changed since it was uploaded (uploaded again before the
@@ -2014,6 +2104,7 @@ impl Drop for MetalHeap {
     fn drop(&mut self) {
         let self_addr = self as *const MetalHeap as usize;
         forget_missed_heap(self_addr);
+        forget_lazy_target_heap(self_addr);
         forget_late(self_addr);
         for slot in self.slot_shadows.iter() {
             let old = slot.swap(0, Ordering::AcqRel);
@@ -2569,6 +2660,21 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
 /// in its own format): its Metal view's id. The texture is listed for the
 /// uploads before submissions (`crate::metal::texture::refresh_viewed`).
 fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Option<Entry> {
+    let dxgi = desc.map_or(0, |d| d[0]);
+    // Defer `MTLTexture` allocation for read-only SRVs of unwritten render/depth/UAV
+    // targets (`WINMAC_LAZY_TARGETS=1`); keep UAVs eager because bindless compute
+    // writes can happen without an explicit UAV barrier (adapted from macbox-gdk #265).
+    if !unordered
+        && crate::metal::texture::lazy_targets_enabled()
+        && let Some((mem, rd)) = crate::resource::texture_memory(resource)
+        && crate::metal::texture::is_target_desc(&rd)
+        && crate::metal::texture::existing_for_srv(resource, dxgi).is_none()
+    {
+        let fallback = null_view(desc, false);
+        meta.lazy_target_mem = mem as usize;
+        meta.null_view = fallback.view;
+        return Some(fallback);
+    }
     // In the view's format where Metal views the texture's so, else the
     // memory's texture in that format.
     // The first level a 2D shader view names (`WINMAC_METAL_TEX_VIEW_LEVELS`:

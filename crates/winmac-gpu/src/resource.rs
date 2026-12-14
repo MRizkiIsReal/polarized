@@ -799,10 +799,35 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
+/// Whether a committed resource's title memory must start zeroed. With
+/// `WINMAC_METAL_UNZERO_RT=1` on the native Metal path, render targets and
+/// depth buffers live in GPU-side Metal textures and D3D12 leaves them
+/// undefined until clear/discard/copy; skipping `write_bytes(0)` avoids
+/// faulting hundreds of MiB of unused CPU RAM pages (adapted from macbox-gdk).
+fn needs_zeroing(desc: &ResourceDesc, metal_unzero: bool) -> bool {
+    const RENDER_TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    !metal_unzero || desc.dimension == BUFFER || desc.flags & (RENDER_TARGET | DEPTH) == 0
+}
+
+#[cfg(windows)]
+fn metal_unzero_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::metal::on()
+            && std::env::var("WINMAC_METAL_UNZERO_RT")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("WINMAC_METAL_UNZERO_RT=1: skipping CPU zero-fill of render-target and depth title memory");
+        }
+        on
+    })
+}
+
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
-    /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    /// runtime named one, else our own; zeroed unless `zero` is false.
+    fn for_resource(info: AllocationInfo, heap_kind: u32, zero: bool) -> Result<Memory, HRESULT> {
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
@@ -811,8 +836,10 @@ impl Memory {
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
-        // SAFETY: the allocator handed out `size` bytes.
-        unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        if zero {
+            // SAFETY: the allocator handed out `size` bytes.
+            unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        }
         Ok(Memory {
             ptr,
             layout,
@@ -2757,7 +2784,11 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
+    #[cfg(windows)]
+    let unzero = metal_unzero_rt();
+    #[cfg(not(windows))]
+    let unzero = false;
+    let memory = match Memory::for_resource(info, heap.kind, needs_zeroing(&desc, unzero)) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -4786,5 +4817,25 @@ mod tests {
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn only_targets_and_depth_on_metal_skip_zeroing() {
+        const RENDER_TARGET: u32 = 1;
+        const DEPTH_STENCIL: u32 = 2;
+        const UNORDERED: u32 = 4;
+        let target = ResourceDesc { flags: RENDER_TARGET, ..texture(1920, 1080, 28, 1) };
+        let depth = ResourceDesc { flags: DEPTH_STENCIL, ..texture(1920, 1080, 45, 1) };
+        let both = ResourceDesc { flags: RENDER_TARGET | UNORDERED, ..texture(1920, 1080, 28, 1) };
+        let unordered = ResourceDesc { flags: UNORDERED, ..texture(1920, 1080, 28, 1) };
+        let sampled = texture(1920, 1080, 28, 1);
+        let written_buffer = ResourceDesc { flags: UNORDERED, ..buffer(1 << 20) };
+        for desc in [&target, &depth, &both] {
+            assert!(!needs_zeroing(desc, true), "{desc:?}");
+            assert!(needs_zeroing(desc, false), "{desc:?}");
+        }
+        for desc in [&unordered, &sampled, &buffer(1 << 20), &written_buffer] {
+            assert!(needs_zeroing(desc, true), "{desc:?}");
+        }
     }
 }

@@ -539,10 +539,18 @@ fn install_ctrl_flush() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
     }
     extern "system" fn on_ctrl(_kind: u32) -> i32 {
         winmac_gpu::pipeline::save_pipeline_cache();
-        0
+        // Terminate cleanly right after flushing caches so multi-threaded titles
+        // do not keep submitting frames until SIGKILL (exit 137; adapted from macbox-gdk).
+        // SAFETY: pseudo-handle for current process; pipeline caches are already flushed.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+        1
     }
     // SAFETY: `on_ctrl` is a plain `extern "system"` callback registered for shutdown flushes.
     unsafe {

@@ -2317,6 +2317,22 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     dispatch_with(this, [x, y, z], flags);
 }
 
+/// `WINMAC_METAL_NARROW_BARRIERS=1`: narrow compute memory barriers to
+/// `MTLBarrierScopeTextures` (texture-only barriers) or `MTLBarrierScopeBuffers`
+/// (non-UAV buffer-only barriers, leaving buffer UAV barriers full-scope for
+/// typed-buffer texture-cache safety; adapted from macbox-gdk). Default off.
+fn narrow_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_NARROW_BARRIERS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("WINMAC_METAL_NARROW_BARRIERS=1: narrowing texture-only and non-UAV buffer compute barriers");
+        }
+        on
+    })
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
@@ -2324,6 +2340,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     // Why it is global, for the log: 1 none given, 2 aliasing, 4 no resource, 8 a depth twin.
     let mut global_why = u8::from(global_barrier);
     let mut need_barrier = global_barrier;
+    let mut all_textures = !global_barrier;
+    let mut all_non_uav_buffers = !global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -2340,11 +2358,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if b.kind != 0 {
                 // Aliasing (1) or UAV (2) barrier.
                 need_barrier = true;
+                all_non_uav_buffers = false;
                 if b.kind == 1 || b.first.is_null() {
                     global_why |= if b.kind == 1 { 2 } else { 4 };
                     global_barrier = true;
+                    all_textures = false;
                 } else {
                     touched.push(b.first);
+                    let is_tex = crate::resource::texture_memory(b.first).is_some()
+                        && crate::resource::buffer_bytes(b.first).is_none();
+                    if !is_tex {
+                        all_textures = false;
+                    }
                 }
                 continue;
             }
@@ -2357,13 +2382,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if b.first.is_null() {
                 global_why |= 4;
                 global_barrier = true;
+                all_textures = false;
+                all_non_uav_buffers = false;
                 continue;
             }
             touched.push(b.first);
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
+            let has_tex = crate::resource::texture_memory(b.first).is_some();
+            let has_buf = crate::resource::buffer_bytes(b.first).is_some();
+            if !(has_tex && !has_buf) {
+                all_textures = false;
+            }
+            if !(has_buf && !has_tex) || before_uav || after_uav {
+                all_non_uav_buffers = false;
+            }
             if before_uav != after_uav
-                && let Some(t) = crate::metal::texture::texture(b.first)
+                && let Some(t) = crate::metal::texture::existing(b.first)
                 && format::has_depth(t.format)
                 && t.depth_twin().is_some()
             {
@@ -2390,6 +2425,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
+    let scope = if global_barrier || !narrow_barriers_on() {
+        3
+    } else if all_textures && !all_non_uav_buffers {
+        2
+    } else if all_non_uav_buffers && !all_textures {
+        1
+    } else {
+        3
+    };
     const WHY: [&str; 9] = [
         "barrier",
         "barrier: none given",
@@ -2401,10 +2445,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         "barrier: none given, aliasing, no resource",
         "barrier: depth twin",
     ];
-    barrier_apply(
+    barrier_apply_scoped(
         this,
         global_barrier.then_some(WHY[usize::from(global_why.min(8))]),
         need_barrier,
+        scope,
         &touched,
         syncs,
         false,
@@ -2425,6 +2470,19 @@ fn barrier_apply(
     ends_pass: bool,
     clears_wait: bool,
 ) {
+    barrier_apply_scoped(this, global, need_barrier, 3, touched, syncs, ends_pass, clears_wait);
+}
+
+fn barrier_apply_scoped(
+    this: This,
+    global: Option<&'static str>,
+    need_barrier: bool,
+    scope: u64,
+    touched: &[This],
+    syncs: Vec<(Arc<MetalTexture>, bool)>,
+    ends_pass: bool,
+    clears_wait: bool,
+) {
     with_state(this, |r| {
         if let Some(why) = global {
             r.flush_pending_clears(why);
@@ -2437,15 +2495,15 @@ fn barrier_apply(
                     if direct {
                         return true;
                     }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                    let Some(th) = crate::metal::texture::existing(res).map(|t| t.handle) else {
                         return false;
                     };
                     r.colors
                         .iter()
                         .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        .any(|c| crate::metal::texture::existing(c.resource).is_some_and(|t| t.handle == th))
                         || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                            crate::metal::texture::existing(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
             if !clears_wait {
@@ -2458,7 +2516,7 @@ fn barrier_apply(
             }
         }
         if need_barrier {
-            r.current.stream.barrier();
+            r.current.stream.barrier_scoped(scope);
         }
         for (t, to_depth) in syncs {
             let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };

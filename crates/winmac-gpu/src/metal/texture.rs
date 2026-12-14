@@ -1689,6 +1689,71 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     format::pixel(host)
 }
 
+/// Epoch bumped whenever a render/depth/UAV target `MetalTexture` is
+/// materialized, used to close the race between deferring a read-only SRV
+/// (`WINMAC_LAZY_TARGETS=1`) and recording it in the wait table.
+static TARGET_MADE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// `WINMAC_LAZY_TARGETS=1`: defers `MTLTexture` allocation for read-only SRVs
+/// of unwritten render/depth/UAV targets until a writer creates them (adapted
+/// from macbox-gdk, restricted to read-only SRVs per fix #265). Default off.
+pub(crate) fn lazy_targets_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_LAZY_TARGETS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("WINMAC_LAZY_TARGETS=1: deferring read-only SRV allocation for unwritten render/depth/UAV targets");
+        }
+        on
+    })
+}
+
+pub(crate) fn is_target_desc(desc: &ResourceDesc) -> bool {
+    desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0
+}
+
+pub(crate) fn target_made_epoch() -> u64 {
+    TARGET_MADE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Read-only lookup of an already-materialized `MetalTexture` for `resource`
+/// without allocating one.
+pub(crate) fn existing(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    existing_of(memory as usize, &desc)
+}
+
+/// Read-only lookup for an SRV of `resource` in DXGI format `dxgi` without
+/// allocating a new `MetalTexture`.
+pub(crate) fn existing_for_srv(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
+    let (memory, mut desc) = crate::resource::texture_memory(resource)?;
+    let wanted = format::pixel(crate::resource::pc_format(dxgi));
+    let raw = pixel(&desc);
+    let own = if raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1 { mtl::R32_UINT } else { raw };
+    if raw == mtl::INVALID {
+        return None;
+    }
+    if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own, wanted) {
+        return existing_of(memory as usize, &desc);
+    }
+    desc.format = dxgi;
+    existing_of(memory as usize, &desc)
+}
+
+fn existing_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    let class = match pixel(desc) {
+        f if format::compressed(f) => format::view_class(f),
+        _ => 0,
+    };
+    let key = (crate::resource::memory_key(memory as u64, desc)?, class);
+    let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|m| m.get(&key))
+        .filter(|t| !of_old_pool(t))
+        .cloned()
+}
+
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
@@ -1767,8 +1832,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
             return Some(t.clone());
         }
     }
-    let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let mut guard = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
     let mut more = 0;
     // mac (`WINMAC_METAL_ALIAS_SHARE`): one placed for a placement of the alias pool the title has given back is not
     // this resource's: it leaves the table ([`STALE`] keeps it while something holds it) and one is made below in
@@ -1861,6 +1926,12 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
     } else if !t.target {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
+    }
+    let notify_target = t.target || is_target_desc(desc);
+    drop(guard);
+    if notify_target {
+        TARGET_MADE_EPOCH.fetch_add(1, Ordering::Release);
+        crate::descriptor::metal::wake_lazy_target(memory);
     }
     Some(t)
 }

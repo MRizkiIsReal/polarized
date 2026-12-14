@@ -106,10 +106,56 @@ for arg in "$@"; do
     shift
 done
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
+# WINMAC_TASKPOLICY=1: keep Wine and title threads on Performance cores without
+# macOS clamping the P-cluster frequency floor while GPU-bound (adapted from macbox-gdk).
+if [ "${WINMAC_TASKPOLICY:-0}" = 1 ] && [ -x /usr/sbin/taskpolicy ]; then
+    set -- /usr/sbin/taskpolicy -l 0 -t 0 "$@"
+fi
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
     export WINMAC_METAL_BOX="$target_dir/metal-box.txt"
     rm -f "$WINMAC_METAL_BOX" "${WINMAC_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libwinmac_metal_host.dylib" "$@"
+fi
+# WINMAC_GAME_MODE=1: turn macOS Game Mode on for the session when policy is
+# automatic, restoring `auto` cleanly on exit (adapted from macbox-gdk).
+GAMEPOLICYCTL=""
+GAME_MODE_SET=0
+if [ "${WINMAC_GAME_MODE:-0}" = 1 ]; then
+    for cand in \
+        "$(command -v gamepolicyctl 2>/dev/null || true)" \
+        /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl \
+        /Library/Developer/CommandLineTools/usr/bin/gamepolicyctl
+    do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            GAMEPOLICYCTL="$cand"
+            break
+        fi
+    done
+    if [ -n "$GAMEPOLICYCTL" ] \
+        && "$GAMEPOLICYCTL" game-mode status 2>/dev/null | grep -qi 'policy is currently automatic'; then
+        if "$GAMEPOLICYCTL" game-mode set on >/dev/null 2>&1; then
+            GAME_MODE_SET=1
+        fi
+    fi
+fi
+if [ "$GAME_MODE_SET" = 1 ]; then
+    restore_game_mode() {
+        [ -n "$GAMEPOLICYCTL" ] && "$GAMEPOLICYCTL" game-mode set auto >/dev/null 2>&1 || true
+    }
+    child=""
+    on_sig() {
+        [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true
+        [ -n "$child" ] && wait "$child" 2>/dev/null || true
+        restore_game_mode
+        exit 143
+    }
+    trap restore_game_mode EXIT
+    trap on_sig INT TERM HUP
+    "$@" &
+    child=$!
+    wait "$child"
+    rc=$?
+    exit "$rc"
 fi
 exec "$@"

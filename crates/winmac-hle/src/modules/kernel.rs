@@ -383,6 +383,40 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
+/// `SetThreadPriority`: with `WINMAC_CLAMP_IDLE_PRIO=1` under Wine on macOS,
+/// raises `THREAD_PRIORITY_IDLE` (-15, mapped to `QOS_CLASS_BACKGROUND` and
+/// throttled to near-zero CPU during streaming) to `THREAD_PRIORITY_LOWEST` (-2).
+/// Adapted from macbox-gdk.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    host::set_thread_priority(thread, effective_thread_priority(priority, clamp_idle_priority()))
+}
+
+const THREAD_PRIORITY_IDLE: i32 = -15;
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+
+fn effective_thread_priority(priority: i32, clamp_idle: bool) -> i32 {
+    if clamp_idle && priority == THREAD_PRIORITY_IDLE {
+        THREAD_PRIORITY_LOWEST
+    } else {
+        priority
+    }
+}
+
+fn parse_clamp_idle(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn clamp_idle_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_clamp_idle(std::env::var("WINMAC_CLAMP_IDLE_PRIO").ok().as_deref());
+        if on {
+            tracing::info!("WINMAC_CLAMP_IDLE_PRIO=1: raising THREAD_PRIORITY_IDLE (-15) to THREAD_PRIORITY_LOWEST (-2)");
+        }
+        on
+    })
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -416,6 +450,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -584,6 +619,12 @@ mod host {
         }
         host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
     }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+            thread, priority,
+        )
+    }
 }
 
 #[cfg(not(windows))]
@@ -652,6 +693,10 @@ mod host {
 
     pub(super) fn suspend_thread(_: *mut c_void) -> u32 {
         0
+    }
+
+    pub(super) fn set_thread_priority(_: *mut c_void, _: i32) -> i32 {
+        1
     }
 }
 
@@ -837,5 +882,19 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn idle_priority_is_raised_only_when_clamping() {
+        assert_eq!(effective_thread_priority(THREAD_PRIORITY_IDLE, true), THREAD_PRIORITY_LOWEST);
+        assert_eq!(effective_thread_priority(THREAD_PRIORITY_IDLE, false), THREAD_PRIORITY_IDLE);
+        for p in [-2, -1, 0, 1, 2, 15] {
+            assert_eq!(effective_thread_priority(p, true), p);
+            assert_eq!(effective_thread_priority(p, false), p);
+        }
+        assert!(parse_clamp_idle(Some("1")));
+        assert!(parse_clamp_idle(Some("on")));
+        assert!(!parse_clamp_idle(None));
+        assert!(!parse_clamp_idle(Some("0")));
     }
 }

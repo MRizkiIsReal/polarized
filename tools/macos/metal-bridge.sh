@@ -1117,6 +1117,21 @@ static NTSTATUS make_layer(void *p)
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 install_mouse_monitor_main();
+                // `WINMAC_METAL_FULLSCREEN=1`: automatically enter native macOS fullscreen once
+                // the window is on screen (default off).
+                const char *fs = getenv("WINMAC_METAL_FULLSCREEN");
+                if (fs && (!strcmp(fs, "1") || !strcasecmp(fs, "on") || !strcasecmp(fs, "true"))) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        NSView *v = (__bridge NSView *)metal_view;
+                        NSWindow *win = [v isKindOfClass:[NSView class]] ? v.window : nil;
+                        if (win && !(win.styleMask & NSWindowStyleMaskFullScreen)) {
+                            win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+                            [win makeKeyAndOrderFront:nil];
+                            [win toggleFullScreen:nil];
+                            fprintf(stderr, "winmac_metal: entered native fullscreen (WINMAC_METAL_FULLSCREEN=1)\n");
+                        }
+                    });
+                }
             });
         }
         CGSize size = fit_layer();
@@ -3590,6 +3605,69 @@ static int mvfg_generate(id<MTLCommandBuffer> commands, id<MTLTexture> src, doub
     return made;
 }
 
+// WINMAC_PCORE_QOS=1: promote hot submit/present threads once per thread to
+// QOS_CLASS_USER_INTERACTIVE so macOS keeps them on Performance cores (adapted from macbox-gdk).
+static int pcore_qos_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("WINMAC_PCORE_QOS");
+        on = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
+        if (on) fprintf(stderr, "winmac_metal: P-core USER_INTERACTIVE QoS enabled for submit/present (WINMAC_PCORE_QOS=1)\n");
+    }
+    return on;
+}
+
+static void pcore_promote_thread_once(void)
+{
+    static __thread int promoted = 0;
+    if (__builtin_expect(promoted, 1)) return;
+    promoted = 1;
+    if (pcore_qos_on()) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+// WINMAC_FG_PACE_GPU=1: pace MVFG from the title's GPU completion cadence
+// (`GPUEndTime`) rather than wall-clock present() intervals that include
+// low-latency/slot holds (adapted from macbox-gdk).
+static os_unfair_lock mvfg_cad_lock = OS_UNFAIR_LOCK_INIT;
+static double mvfg_cad_last_end, mvfg_cad_ema, mvfg_cad_at;
+
+static int mvfg_pace_gpu_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("WINMAC_FG_PACE_GPU");
+        on = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
+        if (on) fprintf(stderr, "winmac_metal: GPU-cadence MVFG pacing enabled (WINMAC_FG_PACE_GPU=1)\n");
+    }
+    return on;
+}
+
+static void mvfg_cad_note(id<MTLCommandBuffer> done)
+{
+    double end = done.GPUEndTime;
+    if (!(end > 0.0)) return;
+    os_unfair_lock_lock(&mvfg_cad_lock);
+    if (mvfg_cad_last_end > 0.0 && end > mvfg_cad_last_end) {
+        double d = end - mvfg_cad_last_end;
+        if (d >= 0.008 && d <= 0.125) {
+            mvfg_cad_ema = (mvfg_cad_ema > 0.0) ? (0.85 * mvfg_cad_ema + 0.15 * d) : d;
+            mvfg_cad_at = CACurrentMediaTime();
+        }
+    }
+    mvfg_cad_last_end = end;
+    os_unfair_lock_unlock(&mvfg_cad_lock);
+}
+
+static double mvfg_cad_get(void)
+{
+    os_unfair_lock_lock(&mvfg_cad_lock);
+    double e = mvfg_cad_ema, at = mvfg_cad_at;
+    os_unfair_lock_unlock(&mvfg_cad_lock);
+    if (!(e > 0.0) || CACurrentMediaTime() - at > 0.25) return 0.0;
+    return e;
+}
+
 static u64 mvfg_last_ns;
 static double mvfg_base = 1.0 / 30.0;
 
@@ -3601,10 +3679,15 @@ static void present_mvfg(struct present_args *a, u64 start, u64 asked)
     double dt = mvfg_last_ns ? (double)(now - mvfg_last_ns) * 1e-9 : 1.0;
     mvfg_last_ns = now;
     if (dt >= 0.004 && dt <= 0.35) mvfg_base += (dt - mvfg_base) * 0.1;
+    double pace_base = mvfg_base;
+    if (mvfg_pace_gpu_on()) {
+        double cad = mvfg_cad_get();
+        if (cad > 0.0) pace_base = cad;
+    }
     int hz = atomic_load_explicit(&mvfg_hz, memory_order_relaxed);
     double p = 1.0 / (hz >= 20 ? hz : 60);
     // Refreshes a real frame lasts (4% short, so a batch never outlasts the title's frame); no more frames than refreshes.
-    double r = 0.96 * mvfg_base / p;
+    double r = 0.96 * pace_base / p;
     int n = mfx_fg_enabled ? mvfg_mode() : 1;
     if (n > (int)r) n = r >= 1.0 ? (int)r : 1;
     int s = mvfg_take();
@@ -3658,6 +3741,7 @@ static void present_mvfg(struct present_args *a, u64 start, u64 asked)
                         (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
         } else if (done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime
                    && done.GPUEndTime - done.GPUStartTime < 60.0) {
+            if (mvfg_pace_gpu_on()) mvfg_cad_note(done);
             u64 ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
             atomic_fetch_add(&mvfg_gpu_ns, ns);
             if (made && gpu_word) atomic_fetch_add(gpu_word, ns);
@@ -3690,6 +3774,7 @@ static void present_mvfg(struct present_args *a, u64 start, u64 asked)
 }
 static NTSTATUS present(void *p)
 {
+    pcore_promote_thread_once();
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -6591,8 +6676,22 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+static inline int has_whole_primitive(u64 prim, u64 count, u64 instances)
+{
+    if (!instances) return 0;
+    switch (prim) {
+    case MTLPrimitiveTypePoint:         return count >= 1;
+    case MTLPrimitiveTypeLine:
+    case MTLPrimitiveTypeLineStrip:     return count >= 2;
+    case MTLPrimitiveTypeTriangle:
+    case MTLPrimitiveTypeTriangleStrip: return count >= 3;
+    default:                            return count > 0;
+    }
+}
+
 static NTSTATUS submit(void *p)
 {
+    pcore_promote_thread_once();
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
@@ -7027,7 +7126,7 @@ static NTSTATUS submit(void *p)
                     else for (u64 r = 0; r < records; r++)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                     compute_wrote_since_enc = 1;
                     break;
                 }
@@ -7127,25 +7226,31 @@ static NTSTATUS submit(void *p)
                 }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
-                compute_dirty = 1;
+                compute_dirty = 3;
                 compute_wrote_since_enc = 1;
                 break;
-            case K_BARRIER:
+            case K_BARRIER: {
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
-                // already synchronized via `waitForFence:`).
-                if (compute && compute_dirty) {
+                // already synchronized via `waitForFence:`). Optional operand
+                // `o[0]` narrows scope: 1=Buffers, 2=Textures, 3=Both.
+                u64 bscope = (len >= 2) ? (o[0] & 3ull) : 3ull;
+                if (!bscope) bscope = 3ull;
+                if (compute && (compute_dirty & (int)bscope)) {
                     // A serial encoder already runs each dispatch after the one before it, memory effects included,
                     // so WINMAC_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
                     // encoder, for WINMAC_METAL_CONCURRENT_PIPES, keeps it).
                     static int no_bar = -1;
                     if (no_bar < 0) { const char *e = getenv("WINMAC_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
+                    u64 need = bscope & (u64)compute_dirty;
                     if (no_bar && serial_compute == 1 && !compute_conc) atomic_fetch_add(&bar_skipped, 1);
                     else {
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        MTLBarrierScope mscope = ((need & 1ull) ? MTLBarrierScopeBuffers : 0)
+                                               | ((need & 2ull) ? MTLBarrierScopeTextures : 0);
+                        [compute memoryBarrierWithScope:mscope];
                         atomic_fetch_add(&bar_sent, 1);
                     }
-                    compute_dirty = 0;
+                    compute_dirty &= ~(int)need;
                 }
                 if (compute) ind_c_saw_barrier = 1;
                 if (render && render_dirty) {
@@ -7156,6 +7261,7 @@ static NTSTATUS submit(void *p)
                 }
                 END_BLIT
                 break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
@@ -7360,7 +7466,7 @@ static NTSTATUS submit(void *p)
                                             [compute setTexture:exp_tex atIndex:0];
                                             [compute setTexture:exp_r16 atIndex:1];
                                             [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-                                            compute_dirty = 1;
+                                            compute_dirty = 3;
                                         }
                                     }
                                 } else {
@@ -7478,7 +7584,7 @@ static NTSTATUS submit(void *p)
                                 [compute setBytes:&sa length:sizeof(sa) atIndex:0];
                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                                compute_dirty = 1;
+                                compute_dirty = 3;
                                 fg_snap_w = sw;
                                 fg_snap_h = sh;
                                 fg_snap_mv_sx = smv_sx;
@@ -7959,6 +8065,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                if (!has_whole_primitive(o[0], o[2], o[3])) break;
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[3]);
@@ -7966,6 +8073,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                if (!has_whole_primitive(o[0], o[1], o[5])) break;
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[5]);
@@ -8182,7 +8290,7 @@ static NTSTATUS submit(void *p)
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
@@ -8199,7 +8307,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, z)
                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     }
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                 }
                 break;
             }
@@ -8289,7 +8397,7 @@ static NTSTATUS submit(void *p)
                 [compute dispatchThreadgroups:MTLSizeMake((dthreads + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 // The builds that follow read what this wrote: they are in an encoder of their own, which waits
                 // for this one's fence (ACCEL ends it). Another decode pass writes elsewhere and needs no barrier.
-                compute_dirty = 1;
+                compute_dirty = 3;
                 break;
             }
             case K_RT_COPY: {
@@ -8343,7 +8451,7 @@ static NTSTATUS submit(void *p)
                 [compute setBuffer:ppool offset:o[1] atIndex:3];
                 [compute setBytes:&pa length:sizeof pa atIndex:4];
                 [compute dispatchThreadgroups:MTLSizeMake((ptriangles + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                compute_dirty = 1;
+                compute_dirty = 3;
                 break;
             }
             case K_EXPAND_RECTS_INDIRECT: {
