@@ -141,6 +141,8 @@ static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
+static id<MTLBuffer> ambient_depth;
+static id<MTLComputePipelineState> cached_gather, cached_raise;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 
 static void init_cache(void)
@@ -6065,11 +6067,17 @@ static const char *AMBIENT_SOURCE =
     "}\n"
     "#else\n"
     "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "                           device float *sample_z [[buffer(3)]],\n"
+    "#endif\n"
     "                           constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
     "                           uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= PX || at.y >= PY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
     "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "    sample_z[at.y * PX + at.x] = p.z;\n"
+    "#endif\n"
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
@@ -6102,6 +6110,9 @@ static const char *AMBIENT_SOURCE =
     "}\n"
     "#endif\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "                          device const float *sample_z [[buffer(3)]],\n"
+    "#endif\n"
     "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
@@ -6162,7 +6173,11 @@ static const char *AMBIENT_SOURCE =
     "        float sum = 0.0f;\n"
     "        for (int k = 0; k < 4; k++) {\n"
     "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "#if AMBIENT_DEPTH_CACHE\n"
+    "            float z = sample_z[uint(q.y) * PX + uint(q.x)];\n"
+    "#else\n"
     "            float z = seen(depth, int2((float2(q) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y).z;\n"
+    "#endif\n"
     "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
     "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
     "#if AMBIENT_SHADE\n"
@@ -6280,6 +6295,23 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
             fprintf(stderr, "winmac_metal: ambient shading groups %s (pipeline limit %lu)\n",
                     ambient_large_groups ? "32x32" : "8x8", (unsigned long)made[4].maxTotalThreadsPerThreadgroup);
+        }
+        const char *reuse = getenv("WINMAC_METAL_AMBIENT_DEPTH_CACHE");
+        if (reuse && !strcmp(reuse, "1") && made[3] && made[4]) {
+            NSMutableDictionary *macros = [co.preprocessorMacros mutableCopy];
+            macros[@"AMBIENT_DEPTH_CACHE"] = @1;
+            co.preprocessorMacros = macros;
+            id<MTLLibrary> cached = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
+            id<MTLFunction> gather = [cached newFunctionWithName:names[3]];
+            id<MTLFunction> raise = [cached newFunctionWithName:names[4]];
+            if (gather && raise) {
+                cached_gather = [device newComputePipelineStateWithFunction:gather error:&e];
+                cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
+                if (cached_gather && cached_raise && (!ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
+                    ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
+            }
+            if (!ambient_depth)
+                fprintf(stderr, "winmac_metal: ambient depth cache unavailable, using original pipelines\n");
         }
     });
     return pass < 7 ? made[pass] : nil;
@@ -7216,6 +7248,7 @@ static NTSTATUS submit(void *p)
         u64 at = 0;
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
+        const u64 *depth_gather = NULL;
         int have_cur = 0, adj = 0, adj_bar = 0;
         while (at < a->words) {
             u64 header = w[at];
@@ -8541,6 +8574,13 @@ static NTSTATUS submit(void *p)
                 if (len != 10) { ok = 0; break; }
                 __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
+                bool store_depth = ambient_depth && o[0] == 3 && o[2] && o[4] == 20 && o[5] == 45 && o[6] == 1;
+                bool use_depth = o[0] == 4 && depth_gather && o == depth_gather + 10 &&
+                    o[2] == depth_gather[2] && o[8] && o[8] == depth_gather[8] &&
+                    !memcmp((const void *)(uintptr_t)o[7], (const void *)(uintptr_t)depth_gather[7], o[8]);
+                depth_gather = store_depth ? o : NULL;
+                if (store_depth) ap = cached_gather;
+                if (use_depth) ap = cached_raise;
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
@@ -8562,6 +8602,7 @@ static NTSTATUS submit(void *p)
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
                 [compute setBuffer:ambient_points offset:0 atIndex:1];
                 [compute setBytes:(const void *)(uintptr_t)o[7] length:o[8] atIndex:2];
+                if (store_depth || use_depth) [compute setBuffer:ambient_depth offset:0 atIndex:3];
                 if (o[1]) [compute setTexture:OBJ(o[1]) atIndex:0];
                 if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
                 if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
