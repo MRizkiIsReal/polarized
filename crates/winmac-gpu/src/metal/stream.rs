@@ -85,6 +85,9 @@ pub(crate) enum Kind {
     /// `WINMAC_DRAIN_BEFORE`: the command buffer is committed here; with 1, the encoding thread
     /// waits until the GPU has run it ([`Stream::drain`]).
     Drain = 42,
+    /// `ResolveSubresource`: a multisample texture's slice into a single-sample texture's
+    /// level and slice ([`Stream::resolve`]).
+    Resolve = 43,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -611,6 +614,13 @@ impl Stream {
         self.push(Kind::Drain, &[u64::from(wait)]);
     }
 
+    /// Resolves multisample texture `from` (texture, level, slice) into single-sample `to`
+    /// (texture, level, slice) of the same colour pixel format.
+    pub(crate) fn resolve(&mut self, from: (Handle, u32, u32), to: (Handle, u32, u32)) {
+        let w = |v: u32| u64::from(v);
+        self.push(Kind::Resolve, &[from.0, w(from.2), w(from.1), to.0, w(to.2), w(to.1)]);
+    }
+
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
     pub(crate) fn args(&mut self, stage: RenderStage, heaps: (Handle, Handle), arguments: &[u8]) {
         let at = self.keep(arguments);
@@ -955,6 +965,13 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_encodes_slice_before_level_for_the_bridge() {
+        let mut s = Stream::default();
+        s.resolve((71, 0, 3), (72, 1, 2));
+        assert_eq!(s.words(), &[43 | (7 << 16), 71, 3, 0, 72, 2, 1]);
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {

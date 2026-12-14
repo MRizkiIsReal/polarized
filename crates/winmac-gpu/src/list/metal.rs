@@ -3421,6 +3421,40 @@ impl Recording {
         }
     }
 
+    /// `ResolveSubresource`: subresource `src_sub` of multisample texture `src` into `dst_sub` of
+    /// single-sample `dst`, in their shared colour format. False where D3D12 has no such resolve either
+    /// (integer, depth and stencil formats), or for formats that differ or a source of one sample.
+    fn resolve(&mut self, dst: This, dst_sub: u32, src: This, src_sub: u32) -> bool {
+        let (Some((from, from_level, from_slice, _)), Some((to, to_level, to_slice, _))) =
+            (texture_at(src, src_sub), texture_at(dst, dst_sub))
+        else {
+            return false;
+        };
+        if from.samples < 2
+            || to.samples != 1
+            || from_level != 0
+            || to.kind == 7
+            || level_size(&from, from_level) != level_size(&to, to_level)
+            || from.format != to.format
+            || int_type_off(from.format) != 0
+            || format::has_depth(from.format)
+            || format::has_stencil(from.format)
+        {
+            return false;
+        }
+        self.flush_clears_for(src);
+        self.flush_clears_for(dst);
+        self.end_pass();
+        let s = &mut self.current.stream;
+        s.barrier();
+        s.resolve((from.handle, from_level, from_slice), (to.handle, to_level, to_slice));
+        s.barrier();
+        to.gpu_wrote();
+        self.current.keep.extend([from, to]);
+        self.note_texback(dst);
+        true
+    }
+
     /// `CopyResource` of two textures: every level and slice the two share.
     fn copy_whole(&mut self, dst: This, src: This) -> bool {
         let (Some(from), Some(to)) = (crate::metal::texture::texture(src), crate::metal::texture::texture(dst)) else {
@@ -3502,12 +3536,19 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
     copy_resource(this, dst, src);
 }
 
-extern "system" fn resolve(_: This, _: This, _: u32, _: This, _: u32, _: u32) {
-    // Dropped: the first few are logged, so a run says whether the title resolves.
-    static DROPPED: AtomicU64 = AtomicU64::new(0);
-    let n = DROPPED.fetch_add(1, Ordering::Relaxed);
-    if n < 4 || n.is_power_of_two() {
-        tracing::warn!(n, "metal: a multisample resolve was dropped");
+extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    let mut done = false;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("WINMAC_METAL_RESOLVE").is_none_or(|v| v != "0")) {
+        with(this, |r| done = r.resolve(dst, dst_sub, src, src_sub));
+    }
+    if !done {
+        // One Metal cannot make is dropped: the first few are logged, so a run says what the title resolves.
+        static DROPPED: AtomicU64 = AtomicU64::new(0);
+        let n = DROPPED.fetch_add(1, Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            tracing::warn!(n, format, "metal: a multisample resolve was dropped");
+        }
     }
 }
 

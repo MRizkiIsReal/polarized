@@ -66,7 +66,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 33
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5168,6 +5168,7 @@ enum {
                          // in the copy, its vertices, the buffer unmapped title memory resolves to (0: none), then the
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
+    K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -8104,6 +8105,31 @@ static NTSTATUS submit(void *p)
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
+            case K_RESOLVE: {
+                // An empty render pass that loads the multisample texture and resolves it into the single-sample
+                // one, keeping the multisample texels for later passes. Colour formats only (the caller checks).
+                if (len != 7 || !o[0] || !o[3]) { ok = 0; break; }
+                __unsafe_unretained id<MTLTexture> ms = OBJ(o[0]), one = OBJ(o[3]);
+                if (ms.sampleCount < 2 || one.sampleCount != 1 || ms.pixelFormat != one.pixelFormat) { ok = 0; break; }
+                END_COMPUTE END_BLIT END_RENDER
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *ra = pass.colorAttachments[0];
+                ra.texture = ms;
+                ra.slice = o[1];
+                ra.level = o[2];
+                ra.loadAction = MTLLoadActionLoad;
+                ra.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                ra.resolveTexture = one;
+                ra.resolveSlice = o[4];
+                ra.resolveLevel = o[5];
+                render = [commands renderCommandEncoderWithDescriptor:pass];
+                ENC_LABEL(render, 'R')
+                if (!render) { ok = 0; break; }
+                RESET_RENDER_CACHE();
+                [render waitForFence:fence beforeStages:ALL_RENDER];
+                END_RENDER
+                break;
+            }
             case K_DOWNLOAD:
                 atomic_fetch_add(&cmd_download, 1);
                 if (len != 14) { ok = 0; break; }
