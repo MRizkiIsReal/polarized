@@ -1221,17 +1221,79 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     Ok(())
 }
 
-/// Inflates a zlib stream into `out`, returning the bytes written. A stream
-/// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// Inflates a zlib stream into `out`, returning the bytes written. Uses
+/// SIMD-accelerated `zlib-rs` with a thread-local state to avoid per-chunk
+/// window allocations (vodka v0.7.3+); `WINMAC_INFLATE=miniz` falls back to
+/// `miniz_oxide` for A/B checks.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    static USE_MINIZ: OnceLock<bool> = OnceLock::new();
     let started = std::time::Instant::now();
-    let result = miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false).map_err(|status| {
-        tracing::debug!(?status, "dstorage: zlib stream");
-        INVALID_DATA
-    });
+    let result = if *USE_MINIZ.get_or_init(|| {
+        std::env::var("WINMAC_INFLATE")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("miniz"))
+    }) {
+        miniz_oxide::inflate::decompress_slice_iter_to_slice(
+            out,
+            std::iter::once(source),
+            true,
+            false,
+        )
+        .map_err(|status| {
+            tracing::debug!(?status, "dstorage: zlib stream (miniz_oxide)");
+            INVALID_DATA
+        })
+    } else {
+        inflate_zlib_rs(source, out).map_err(|reason| {
+            tracing::debug!(reason, "dstorage: zlib stream (zlib-rs)");
+            INVALID_DATA
+        })
+    };
     INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+    thread_local! {
+        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+    }
+    INFLATE.with_borrow_mut(|state| {
+        state.reset(true);
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        let status = loop {
+            match state.decompress(
+                &source[in_pos..],
+                &mut dest[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            ) {
+                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                Ok(zlib_rs::Status::Ok) => {
+                    let next_in = state.total_in() as usize;
+                    let next_out = state.total_out() as usize;
+                    if next_in == in_pos && next_out == out_pos {
+                        break Ok(zlib_rs::Status::BufError);
+                    }
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                other => break other,
+            }
+        };
+        let written = state.total_out() as usize;
+        match status {
+            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            other => Err(state.error_message().unwrap_or(match other {
+                Ok(zlib_rs::Status::BufError) => "incomplete stream or insufficient output space",
+                Ok(zlib_rs::Status::StreamEnd) => "output exceeds destination",
+                Err(error) => error.as_str(),
+                _ => "zlib stream did not end",
+            })),
+        }
+    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
