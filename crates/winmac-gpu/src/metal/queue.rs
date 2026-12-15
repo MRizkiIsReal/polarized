@@ -1016,9 +1016,7 @@ mod tests {
     #[test]
     fn backlog_window_only_expands_for_ready_batches() {
         let batch = |count| {
-            let mut words = Packet::new(false);
-            words.resolved(vec![1; count]);
-            SubmitJob::Batch { seq: 1, words, keep_bytes: Vec::new(), owed: Owed::default() }
+            SubmitJob::Batch { seq: 1, words: vec![1; count], keep_bytes: Vec::new(), owed: Owed::default() }
         };
         let mut queue = VecDeque::from([batch(1)]);
         assert_eq!(merge_window(&queue, true), MAX_MERGED_WORDS);
@@ -1027,7 +1025,7 @@ mod tests {
         assert_eq!(merge_window(&queue, true), 88_000);
         queue.push_front(batch(0));
         assert_eq!(merge_window(&queue, true), MAX_MERGED_WORDS);
-        queue.push_front(SubmitJob::Signal { fence: 0, value: 1, pending_id: 0 });
+        queue.push_front(SubmitJob::Signal { fence: 0, value: 1, pending_id: 0, kept: false });
         assert_eq!(merge_window(&queue, true), MAX_MERGED_WORDS);
     }
 
