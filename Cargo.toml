@@ -45,6 +45,8 @@ tempfile = "3.27.0"
 rayon = "1.12"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0, vodka#470).
+fast-bcpack = "=0.2.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
