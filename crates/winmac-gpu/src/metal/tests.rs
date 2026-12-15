@@ -44,6 +44,9 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // Wine can reuse this address for another fixture's empty structure view.
+        let base = self.at as u64;
+        rt::end_for_test(base, base + self.len as u64);
         // SAFETY: our allocation, no longer used.
         unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
     }
