@@ -31,6 +31,8 @@ Semua perbandingan gambar menghasilkan 0 piksel RGB9E5 berbeda dari 698.880 dan 
 
 ## Verifikasi lokal
 
+`cargo xtask policy` gagal pada dua kondisi yang sudah ada di `6714adf` (`policy.log`). Ukuran `tools/macos/metal-bridge.sh` naik dari 534.827 menjadi 535.303 byte dengan batas 524.288 byte. `tools/macos/tests/Maintenance.swift` belum masuk daftar izin. Pemeriksaan aset tetap berlaku. Build lokal lulus, gerbang distribusi belum lulus.
+
 - `native-final.log` mencatat 449 lulus dan 12 diabaikan. `wine-final.log` mencatat 171 lulus dan 3 diabaikan. Keduanya tanpa kegagalan. Rangkaian yang juga memuat winmac-formats saat revisi BCPack mencatat 530 dan 252 lulus.
 - DirectStorage pada zlib-rs dan miniz masing-masing 27 lulus, 1 diabaikan. Cargo.lock mengunci zlib-rs 0.6.9. Angka percepatan BCPack 2× dan pengurangan stutter audio belum terbukti di game.
 - `gpu-final.log` mencatat 82 lulus dan 2 benchmark manual diabaikan sebelum eksperimen terakhir. Kedua bridge dibangun ulang lagi sesudahnya. MSC wajib x86_64 lulus 4/4 (`msc-final.log`). FSR Lite lulus pada 1280×720 dan 1120×624 menuju 1080p (`smoke.log`, `fsr-balanced.log`). Tes motion dan history lulus. Release `winmac.exe --version` menampilkan 0.1.1, versi workspace fork.
