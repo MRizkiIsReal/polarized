@@ -160,6 +160,23 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
+/// Input poll interval (`WINMAC_INPUT_POLL_MS`, default 8 ms, clamped 2..=16).
+fn parse_input_poll_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(2, 16))
+        .unwrap_or(POLL.as_millis() as u64);
+    Duration::from_millis(ms)
+}
+
+fn input_poll_interval() -> Duration {
+    let interval = parse_input_poll_ms(std::env::var("WINMAC_INPUT_POLL_MS").ok().as_deref());
+    if interval != POLL {
+        tracing::info!(poll_ms = interval.as_millis() as u64, "WINMAC_INPUT_POLL_MS: input poll interval");
+    }
+    interval
+}
+
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
 /// lists it under Controls.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -680,9 +697,10 @@ impl Hub {
         std::thread::spawn(move || {
             // mac: a panic in one poll (the settings menu's, on 9 Dec 2026) ended this thread, and with it every
             // input the title got; a poll that panics is logged and the next one runs.
+            let poll_interval = input_poll_interval();
             let mut panics = 0u32;
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(poll_interval);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.poll())).is_err() {
                     panics += 1;
                     if panics <= 5 {
@@ -2846,5 +2864,17 @@ mod tests {
         assert_eq!(scripted.right_trigger, 1.0);
         // Without the PC layout every key is on the old table.
         assert_eq!(state.keyboard_pad_as(&[key(0x09)], &[], 3, false).buttons, VIEW);
+    }
+
+    #[test]
+    fn input_poll_interval_defaults_to_8ms_and_clamps_to_2_16ms() {
+        assert_eq!(parse_input_poll_ms(None), Duration::from_millis(8));
+        assert_eq!(parse_input_poll_ms(Some("")), Duration::from_millis(8));
+        assert_eq!(parse_input_poll_ms(Some("abc")), Duration::from_millis(8));
+        assert_eq!(parse_input_poll_ms(Some("0")), Duration::from_millis(2));
+        assert_eq!(parse_input_poll_ms(Some("1")), Duration::from_millis(2));
+        assert_eq!(parse_input_poll_ms(Some("4")), Duration::from_millis(4));
+        assert_eq!(parse_input_poll_ms(Some("16")), Duration::from_millis(16));
+        assert_eq!(parse_input_poll_ms(Some("50")), Duration::from_millis(16));
     }
 }
