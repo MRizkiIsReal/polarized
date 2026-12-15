@@ -2680,6 +2680,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         && crate::metal::texture::lazy_targets_enabled()
         && let Some((mem, rd)) = crate::resource::texture_memory(resource)
         && crate::metal::texture::is_target_desc(&rd)
+        && !rd.small_color_target()
         && crate::metal::texture::existing_for_srv(resource, dxgi).is_none()
     {
         let fallback = null_view(desc, false);

@@ -799,15 +799,21 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
+impl ResourceDesc {
+    pub(crate) fn small_color_target(&self) -> bool {
+        self.flags & 3 == 1 && self.width <= 1024 && self.height <= 1024
+    }
+}
+
 /// Whether a committed resource's title memory must start zeroed. With
-/// `WINMAC_METAL_UNZERO_RT=1` on the native Metal path, render targets and
-/// depth buffers live in GPU-side Metal textures and D3D12 leaves them
-/// undefined until clear/discard/copy; skipping `write_bytes(0)` avoids
-/// faulting hundreds of MiB of unused CPU RAM pages (adapted from macbox-gdk).
+/// `WINMAC_METAL_UNZERO_RT=1` on the native Metal path, depth buffers live in
+/// GPU-side Metal textures and D3D12 leaves them undefined until
+/// clear/discard/copy; skipping `write_bytes(0)` avoids faulting unused CPU
+/// RAM pages (adapted from macbox-gdk). Colour targets stay zeroed: titles
+/// sample them before any write.
 fn needs_zeroing(desc: &ResourceDesc, metal_unzero: bool) -> bool {
-    const RENDER_TARGET: u32 = 1;
     const DEPTH: u32 = 2;
-    !metal_unzero || desc.dimension == BUFFER || desc.flags & (RENDER_TARGET | DEPTH) == 0
+    !metal_unzero || desc.dimension == BUFFER || desc.flags & DEPTH == 0
 }
 
 #[cfg(windows)]
@@ -4820,7 +4826,18 @@ mod tests {
     }
 
     #[test]
-    fn only_targets_and_depth_on_metal_skip_zeroing() {
+    fn small_color_targets_require_a_real_view() {
+        for (w, h, flags, eager) in [
+            (512, 1024, 1, true), (1024, 1024, 5, true), (1025, 1, 1, false),
+            (1, 1025, 1, false), (512, 512, 2, false), (512, 512, 4, false),
+        ] {
+            let desc = ResourceDesc { flags, ..texture(w, h, 28, 1) };
+            assert_eq!(desc.small_color_target(), eager, "{desc:?}");
+        }
+    }
+
+    #[test]
+    fn only_depth_on_metal_can_skip_zeroing() {
         const RENDER_TARGET: u32 = 1;
         const DEPTH_STENCIL: u32 = 2;
         const UNORDERED: u32 = 4;
@@ -4830,11 +4847,11 @@ mod tests {
         let unordered = ResourceDesc { flags: UNORDERED, ..texture(1920, 1080, 28, 1) };
         let sampled = texture(1920, 1080, 28, 1);
         let written_buffer = ResourceDesc { flags: UNORDERED, ..buffer(1 << 20) };
-        for desc in [&target, &depth, &both] {
+        for desc in [&depth] {
             assert!(!needs_zeroing(desc, true), "{desc:?}");
             assert!(needs_zeroing(desc, false), "{desc:?}");
         }
-        for desc in [&unordered, &sampled, &buffer(1 << 20), &written_buffer] {
+        for desc in [&target, &both, &unordered, &sampled, &buffer(1 << 20), &written_buffer] {
             assert!(needs_zeroing(desc, true), "{desc:?}");
         }
     }
