@@ -4066,8 +4066,29 @@ pub(crate) fn static_sampler_table(samplers: &[winmac_shader::emit::root::RootSa
     Some(gpu)
 }
 
+/// `WINMAC_METAL_AF_MIN=2..16`: minimum anisotropy floor for non-comparison
+/// trilinear/anisotropic Metal samplers (off by default).
+fn af_min_floor() -> u32 {
+    static FLOOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let v = std::env::var("WINMAC_METAL_AF_MIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let floor = if v >= 2 { v.min(16) } else { 0 };
+        if floor >= 2 {
+            tracing::info!("WINMAC_METAL_AF_MIN={floor}: lifting non-comparison mipmapped linear samplers to at least {floor}x AF");
+        }
+        floor
+    })
+}
+
 /// A D3D12 sampler description as Metal's.
 fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
+    sampler_args_with_af_floor(w, af_min_floor())
+}
+
+fn sampler_args_with_af_floor(w: &[u32; 13], af_min: u32) -> SamplerArgs {
     let filter = w[0];
     let linear = |bit: u32| u64::from(filter >> bit & 1);
     let anisotropic = filter & 0x40 != 0;
@@ -4092,16 +4113,25 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     } else {
         0
     };
+    let min = if anisotropic { 1 } else { linear(4) };
+    let mag = if anisotropic { 1 } else { linear(2) };
+    // Metal: not mipmapped 0, nearest 1, linear 2.
+    let mip = 1 + linear(0);
+    let base_af = if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 };
+    let anisotropy = if af_min >= 2 && !comparison && (anisotropic || (min == 1 && mag == 1 && mip == 2)) {
+        base_af.max(u64::from(af_min.min(16)))
+    } else {
+        base_af
+    };
     SamplerArgs {
-        min: if anisotropic { 1 } else { linear(4) },
-        mag: if anisotropic { 1 } else { linear(2) },
-        // Metal: not mipmapped 0, nearest 1, linear 2.
-        mip: 1 + linear(0),
+        min,
+        mag,
+        mip,
         u: address(w[1]),
         v: address(w[2]),
         w: address(w[3]),
         compare: if comparison { crate::pipeline::metal::compare(windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC(w[6] as i32)) } else { 0 },
-        anisotropy: if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 },
+        anisotropy,
         lod_min: u64::from(w[11]),
         lod_max: u64::from(w[12]),
         border,
@@ -4162,6 +4192,29 @@ mod tests {
         v.reserve(65537);
         recycle(&mut v);
         assert_eq!(v.capacity(), 0);
+    }
+
+    #[test]
+    fn af_min_floor_lifts_only_non_comparison_trilinear_and_anisotropic_samplers() {
+        let mut w = [0u32; 13];
+        // D3D12_FILTER_ANISOTROPIC = 0x55, max anisotropy 4
+        w[0] = 0x55;
+        w[5] = 4;
+        assert_eq!(sampler_args_with_af_floor(&w, 0).anisotropy, 4);
+        assert_eq!(sampler_args_with_af_floor(&w, 16).anisotropy, 16);
+        assert_eq!(sampler_args_with_af_floor(&w, 32).anisotropy, 16);
+        // D3D12_FILTER_MIN_MAG_MIP_LINEAR = 0x15
+        w[0] = 0x15;
+        w[5] = 1;
+        assert_eq!(sampler_args_with_af_floor(&w, 0).anisotropy, 1);
+        assert_eq!(sampler_args_with_af_floor(&w, 8).anisotropy, 8);
+        // Point sampler (0x00) stays untouched
+        w[0] = 0x00;
+        assert_eq!(sampler_args_with_af_floor(&w, 16).anisotropy, 1);
+        // Comparison shadow sampler (D3D12_FILTER_COMPARISON_ANISOTROPIC = 0xd5) stays at title value
+        w[0] = 0xd5;
+        w[5] = 2;
+        assert_eq!(sampler_args_with_af_floor(&w, 16).anisotropy, 2);
     }
 
     #[test]
