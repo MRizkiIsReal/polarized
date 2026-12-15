@@ -48,6 +48,7 @@ private let originalFolder: String? = {
 }()
 
 struct SetupGuide: View {
+    @Environment(\.vodkaTheme) private var theme
     @ObservedObject var s: Session
     let showSession: () -> Void
     @LauncherState private var prerequisites: Prerequisites?
@@ -102,7 +103,7 @@ struct SetupGuide: View {
                             HStack(spacing: 14) {
                                 ForEach(info.formulas, id: \.0) { name, ok in
                                     Label(name, systemImage: ok ? "checkmark" : "arrow.down.circle")
-                                        .font(.callout).foregroundStyle(ok ? mint : .secondary)
+                                        .font(.callout).foregroundStyle(ok ? theme.ok : theme.fgMuted)
                                 }
                             }
                         }
@@ -142,7 +143,7 @@ struct SetupGuide: View {
 
     func row(_ label: String, _ ready: Bool) -> some View {
         Label(label, systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle")
-            .foregroundStyle(ready ? mint : .orange)
+            .foregroundStyle(ready ? theme.ok : theme.warn)
     }
 
     func command(_ text: String) -> some View {

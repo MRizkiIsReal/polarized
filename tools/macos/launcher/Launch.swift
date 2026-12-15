@@ -34,6 +34,7 @@ let display = [
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
+    Option("METAL_AF_MIN", "Anisotropic filtering floor", "4:4×|8:8×|16:16×", "Minimum AF for non-comparison mipmapped samplers. Off uses the game's own filtering."),
     Option("PREWARM", "Shader cache", "1:Rescan before launch|only:Prepare only|0:Off",
            "Shaders are translated before the game starts (once; later launches skip it). Metal builds pipelines during play."),
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
@@ -63,6 +64,9 @@ let memoryOptions = [
     Option("METAL_TEX_MIP_DROP", "Texture levels to skip", "0|1|2|3", "Higher values save memory and soften textures."),
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|")),
     Option("METAL_GOVERNOR", "Release unused textures"),
+    Option("METAL_AMBIENT_SHADE_UNROLL", "Paired ambient samples", "1:On|0:Off", "Processes two ambient occlusion samples per loop iteration without changing pixel output."),
+    Option("PACKET_WINDOW", "Wider Metal batch merging", "1:On|0:Off", "Raises the Metal command batch merge threshold under queue backlog."),
+    Option("TRIM_DEFER", "Defer busy mip cache check", "1:On|0:Off", "Defers submission-time mip cache trim up to 3 times when the mip store lock is busy."),
     Option("METAL_NO_APP_NAP", "Prevent App Nap"),
     Option("METAL_NO_CACHE", "Bypass shader cache"),
     Option("DIAGNOSTICS", "Build with diagnostics")
