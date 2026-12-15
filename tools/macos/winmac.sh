@@ -108,6 +108,12 @@ done
 # Warm with the final launch environment, including the selected switch set.
 # Resolve the pack after Wine path conversion using the launcher executable path.
 if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal ]; then
+    # The Metal bridge keeps converted shaders and compiled pipelines on disk only in a folder it is told of; with none,
+    # every pipeline is compiled again on each launch (80 ms stalls in play). WINMAC_METAL_CACHE, WINMAC_CACHE_DIR or
+    # WINMAC_METAL_NO_CACHE set by you win.
+    if [ -z "${WINMAC_METAL_CACHE+x}" ] && [ -z "${WINMAC_CACHE_DIR:-}" ] && [ -z "${WINMAC_METAL_NO_CACHE+x}" ]; then
+        export WINMAC_METAL_CACHE="$WINEPREFIX/drive_c/users/crossover/AppData/Local/winmac/cache/metal"
+    fi
     mode=${WINMAC_PREWARM:-auto}
     case "$mode" in
         0) ;;
