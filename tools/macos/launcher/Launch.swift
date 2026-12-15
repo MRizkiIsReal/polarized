@@ -33,6 +33,7 @@ let display = [
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("FG_PACE_GPU", "MVFG pacing source", "1:GPU completion cadence|0:Present interval", "Paces MVFG batches from GPU completion time rather than wall-clock present intervals."),
     Option("METAL_DISPLAY_SYNC", "Display sync (vsync)", "1:On (no tearing)|0:Off (unlocked)", "Waits for display refresh to prevent tearing. Off lowers present wait."),
+    Option("METAL_FULLSCREEN", "Fullscreen", "1:On|0:Off", "Enters native macOS fullscreen when the game window opens."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),

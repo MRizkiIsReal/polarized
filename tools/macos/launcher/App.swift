@@ -78,13 +78,15 @@ private struct QuickPreset: Identifiable {
         QuickPreset(
             id: "balanced",
             label: "Balanced (M5)",
-            summary: "Series S · 1920 × 1080 · Balanced 58% · MetalFX FG · AF 8× · 250 Hz input · RT off",
+            summary: "Series S · 1920 × 1080 · Balanced 58% · MVFG 2× (GPU pace) · Fullscreen · AF 8× · RT off",
             values: [
                 "WINMAC_OUTPUT": "1920x1080",
                 "WINMAC_UPSCALER_MODE": nil,
                 "WINMAC_FIDELITYFX_METALFX": "temporal",
-                "WINMAC_FG_MODE": "metalfx",
-                "WINMAC_FG_PACE_GPU": nil,
+                // MVFG ran with 0 dropped batches on M5 16 GB; MetalFX FG has the white interior glass bug (B27).
+                "WINMAC_FG_MODE": "mvfg2x",
+                "WINMAC_FG_PACE_GPU": "1",
+                "WINMAC_METAL_FULLSCREEN": "1",
                 "WINMAC_METAL_DISPLAY_SYNC": "1",
                 "WINMAC_METAL_PRESENT_DEPTH": "1",
                 "WINMAC_INPUT_POLL_MS": "4",
