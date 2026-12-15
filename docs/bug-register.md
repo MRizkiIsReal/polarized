@@ -1,5 +1,13 @@
 # Bug Register Astra: `polarized` di Apple M5 (Fase 0)
 
+## Pembaruan audit dan Fase 3 pada 15 Desember 2026
+
+Lihat [hasil uji dan log per commit](astra-phase3.md). Tabel berikutnya mempertahankan snapshot awal. B1–B11 tetap OPEN karena tidak ada sesi game A/B baru. B3 lulus tes motion sintetis. B6 dan B8 perlu pemeriksaan ulang pantulan, bayangan dan ghosting sesudah RT dimatikan di profil M5 dan GUI 16 GB (`6d224b2`). B7, B9 dan B10 mempertahankan skala, kepadatan dan jarak pandang. B11 belum diuji selama 60 menit.
+
+B32 memiliki koreksi cache pada jalur tiled (`96cbc22`) dan eksperimen shader opt-in (`243f471`). B33 menunggu profil kota. B35 tetap OPEN sebagian. Interval present, p99 frame dan 1% low dapat diukur dengan `WINMAC_METAL_FRAME_TIMES=1` sejak `2d3a85d`. GPU p99 dan latensi belum tersedia.
+
+Temuan tambahan B43 (pesan error BCPack), B44 (pemilihan MSC dan bridge lama), B45 (struktur tersisa antar tes Wine) dan B46 (nama pipeline pada log ANSI) lulus uji regresi lokal masing-masing di `3074115`, `2b06aed`, `3efaae0` dan `bf6831a`. Bukti dan batas pengujian tercantum dalam laporan Fase 3.
+
 Snapshot: 2026-12-15. Basis kode `polarized` `6feb802` (pengecekan baris memakai `git show 6feb802:<path>`). Prefiks: `P:` = `polarized@6feb802`, `W:` = `sahib453/WinMac@781f76d`, `V:` = `skuza-oss/vodka@8ae22b0`, `L:` = `phase-logs/` (read-only). Referensi tracker dipisah ketat: `larpcity/larp#<n>`, `skuza-oss/vodka#<n>`, `sahib453/WinMac#<n>`. Rincian bukti ada di `docs/astra-research.md`.
 
 Baseline gameplay seluruhnya `BELUM TERUKUR` (executable game belum ada). Angka 77/82/85 % bukan bukti dan bukan kriteria status apa pun.
