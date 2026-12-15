@@ -7,7 +7,8 @@ Seconds are relative to the first timestamp in each log. Use a separate file per
 The first selected frame summary sets the starting count. Its timing belongs to the prior
 interval, so only subsequent summaries contribute to the frame-weighted GPU average, the
 worst frame (worst_ms) and the hitch count (hitches, frames past WINMAC_METAL_HITCH_MS, 50 ms
-unless set). A 1 % low needs per-frame times, which the summaries do not carry.
+unless set). WINMAC_METAL_FRAME_TIMES=1 records title present intervals, excluding generated
+frames. The 1% low is the reciprocal of the mean of the slowest ceil(N/100) intervals.
 """
 import argparse
 import datetime
@@ -18,6 +19,7 @@ from pathlib import Path
 def measure(lines, start, end):
     origin = None
     rows = []
+    intervals = []
     for line in lines:
         if origin is not None and "metal frame summary" not in line:
             continue
@@ -31,24 +33,41 @@ def measure(lines, start, end):
         seconds = (now - origin).total_seconds()
         if start <= seconds <= end and "metal frame summary" in line:
             fields = dict(re.findall(r"\b(frame|gpu_ms|gpu_errors|worst_ms|hitches)=([0-9.]+)", line))
-            # worst_ms and hitches are per reporting interval; logs from older builds lack them.
+            if rows and "intervals_ns=" in line:
+                match = re.search(r"\bintervals_ns=\[([\d, ]+)\]", line)
+                samples = [int(v) for v in match[1].split(",")] if match else []
+                if not samples or min(samples) <= 0 or len(samples) != int(fields["frame"]) - rows[-1][1]:
+                    raise ValueError("invalid or incomplete frame intervals")
+                intervals.extend(samples)
+            # Older summaries may lack both counters.
             rows.append((seconds, int(fields["frame"]), float(fields["gpu_ms"]), int(fields["gpu_errors"]),
-                         float(fields.get("worst_ms", 0)), int(fields.get("hitches", 0))))
+                         float(fields["worst_ms"]) if "worst_ms" in fields else None,
+                         int(fields["hitches"]) if "hitches" in fields else None))
 
     if len(rows) < 2:
         raise ValueError("need at least two frame summaries in the window")
     gpu_time = 0.0
-    worst = max(row[4] for row in rows[1:])
-    hitches = sum(row[5] for row in rows[1:])
+    worst = [row[4] for row in rows[1:]]
+    hitches = [row[5] for row in rows[1:]]
     for prev, row in zip(rows, rows[1:]):
         if row[0] <= prev[0] or row[1] <= prev[1]:
             raise ValueError("timestamps and frame counts must increase within a launch")
         gpu_time += (row[1] - prev[1]) * row[2]
     lo, hi = rows[0][0], rows[-1][0]
     frames = rows[-1][1] - rows[0][1]
+    tail = "1% low n/a  frame p99 n/a"
+    if intervals and len(intervals) != frames:
+        raise ValueError("missing frame intervals in selected window")
+    if len(intervals) >= 100:
+        intervals.sort()
+        slow = intervals[-((frames + 99) // 100):]
+        p99 = intervals[(frames * 99 - 1) // 100]
+        tail = f"1% low {1e9 * len(slow) / sum(slow):.2f} fps  frame p99 {p99 / 1e6:.2f} ms"
+    peak = "n/a" if None in worst else f"{max(worst):.0f} ms"
+    count = "n/a" if None in hitches else str(sum(hitches))
     return (f"{lo:.2f}–{hi:.2f} s  {frames} frames  {frames / (hi - lo):.2f} fps  "
             f"GPU {gpu_time / frames:.2f} ms/frame  cumulative GPU errors {rows[-1][3]}  "
-            f"worst frame {worst:.0f} ms  hitches {hitches}")
+            f"worst frame {peak}  hitches {count}  {tail}")
 
 
 if __name__ == "__main__":

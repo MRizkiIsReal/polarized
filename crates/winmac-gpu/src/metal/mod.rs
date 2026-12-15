@@ -484,6 +484,8 @@ struct Presenting {
     last: Option<Instant>,
     worst_ns: u64,
     hitches: u32,
+    /// Title present intervals, batched once per report when explicitly requested.
+    intervals_ns: Vec<u64>,
     before: ([u64; 4], usize),
     /// At the frame before: the guard lock's waits (us), and the bridge's
     /// submit, the GPU's busy and the uploads' time (ns), all since the start.
@@ -742,6 +744,10 @@ impl Metal {
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
+            static TRACE_INTERVALS: OnceLock<bool> = OnceLock::new();
+            if *TRACE_INTERVALS.get_or_init(|| std::env::var("WINMAC_METAL_FRAME_TIMES").is_ok_and(|v| v == "1")) {
+                p.intervals_ns.push(took);
+            }
             p.worst_ns = p.worst_ns.max(took);
             let limit = hitch_ms();
             let count_limit = hitch_count_ms(limit);
@@ -838,8 +844,10 @@ impl Metal {
                 hitches = p.hitches,
                 held_poll = queue::take_poll_runs(),
                 skipped = crate::pipeline::take_pending_skips(),
+                intervals_ns = (!p.intervals_ns.is_empty()).then(|| tracing::field::debug(&p.intervals_ns)),
                 "metal frame summary"
             );
+            p.intervals_ns.clear();
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
                 // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.

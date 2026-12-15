@@ -11,4 +11,17 @@ out=$("$(dirname "$0")/../score-window.py" 0 10 "$d/run.log")
 echo "$out"
 # The first summary belongs to the interval before the window: its 900 ms and 9 hitches are left out.
 case "$out" in *"worst frame 120 ms  hitches 3"*) ;; *) echo "FAIL" >&2; exit 1 ;; esac
+case "$out" in *"1% low n/a"*) ;; *) exit 1 ;; esac
+score="$(dirname "$0")/../score-window.py"
+python3 - "$d/run.log" > "$d/trace.log" <<'PY'
+import sys
+for i, line in enumerate(open(sys.argv[1])):
+    times = [49_000_000] * 99 + [100_000_000 + i * 20_000_000]
+    print(line.strip(), "intervals_ns=" + str(times))
+PY
+"$score" 0 10 "$d/trace.log" | grep -F '1% low 7.69 fps  frame p99 49.00 ms'
+sed '2s/ intervals_ns=.*//' "$d/trace.log" > "$d/partial.log"
+if "$score" 0 10 "$d/partial.log" 2>/dev/null; then exit 1; fi
+sed 's/ worst_ms=.*//' "$d/run.log" > "$d/old.log"
+"$score" 0 10 "$d/old.log" | grep -F 'worst frame n/a  hitches n/a'
 echo "score-window test passed"
