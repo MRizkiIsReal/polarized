@@ -1718,6 +1718,54 @@ static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
 static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
+
+// Compare active content, not just the backing texture in the scaler key.
+// Keep proportional dynamic resolution changes and small zoom steps continuous.
+struct history_view {
+    uint32_t w, h, out_w, out_h;
+    float fov, znear, zfar;
+    int reversed;
+};
+
+static int history_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *v = getenv("WINMAC_HISTORY_CUT");
+        enabled = !v || strcmp(v, "0") != 0;
+    }
+    return enabled;
+}
+
+static int history_cut(struct history_view *last, struct history_view next)
+{
+    struct history_view prev = *last;
+    *last = next;
+    if (!history_enabled()) return 0;
+    if (!prev.w || !prev.h || !next.w || !next.h ||
+        prev.out_w != next.out_w || prev.out_h != next.out_h ||
+        prev.reversed != next.reversed) return 1;
+    double a = (double)prev.w * next.h, b = (double)next.w * prev.h;
+    // Allow a 2% aspect tolerance for rounded internal extents. Use MVFG's
+    // existing FOV cut and reject large jumps in the depth projection.
+    return fabs(a - b) > 0.02 * fmax(a, b) ||
+        !isfinite(next.fov) || !isfinite(prev.fov) ||
+        fabsf(next.fov - prev.fov) > 6.875f ||
+        fmaxf(prev.znear, next.znear) > 2 * fminf(prev.znear, next.znear) ||
+        fmaxf(prev.zfar, next.zfar) > 2 * fminf(prev.zfar, next.zfar);
+}
+// End history policy
+
+// Under submit_lock. Compare only the snapshot selected at present, because
+// the game may send a smaller secondary viewport before its main dispatch.
+static struct history_view temporal_view, fg_view, fg_snapshot;
+static int take_fg_snapshot(void)
+{
+    int valid = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+    if (valid) fg_snap_reset |= history_cut(&fg_view, fg_snapshot);
+    else fg_view = (struct history_view){0};
+    return valid;
+}
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;
 static int fg_need_reset = 1;
@@ -3709,7 +3757,7 @@ static void present_mvfg(struct present_args *a, u64 start, u64 asked)
     pthread_mutex_lock(&submit_lock);
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     id<MTLCommandBuffer> commands = [queue commandBuffer];
-    int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+    int has_snap = take_fg_snapshot();
     fg_snap_w = 0;
     fg_snap_h = 0;
     MTLPixelFormat f = src.pixelFormat;
@@ -3833,7 +3881,7 @@ static NTSTATUS present(void *p)
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
-            int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+            int has_snap = take_fg_snapshot();
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
             fg_snap_w = 0;
             fg_snap_h = 0;
@@ -3856,7 +3904,7 @@ static NTSTATUS present(void *p)
                             && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                             && fg_prev_fmt == (u64)src.pixelFormat
                             && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                        if (!prev_matches || !drawable_interp) {
+                        if (!prev_matches || !drawable_interp || (history_enabled() && fg_snap_reset)) {
                             id<MTLTexture> seed = mfx_ensure_private_tex(
                                 &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                                 out_w, out_h, src.pixelFormat, col_u, nil);
@@ -7264,6 +7312,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_SPATIAL_UPSCALE: {
+                temporal_view = (struct history_view){0};
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
                 id<MTLTexture> dst_tex = OBJ(o[1]);
@@ -7324,6 +7373,9 @@ static NTSTATUS submit(void *p)
                 atomic_store_explicit(&telem_out_h, out_h, memory_order_relaxed);
                 atomic_store_explicit(&telem_upscaler, (u64)(umode + 1), memory_order_relaxed);
                 int reset = (uflags & (1ull << 16)) != 0;
+                struct history_view view = {
+                    in_w, in_h, out_w, out_h, cam_fov, cam_near, cam_far, (uflags & 8) != 0
+                };
                 int enable_sharpen = (uflags & (1ull << 17)) != 0;
                 static int env_init = 0;
                 static float env_j_sign_x = 1.0f, env_j_sign_y = 1.0f;
@@ -7489,7 +7541,8 @@ static NTSTATUS submit(void *p)
                             mfx_temporal.motionVectorScaleY = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
                             mfx_temporal.depthReversed = (uflags & 0x8ull) != 0 ? YES : NO;
                             mfx_temporal.preExposure = (isfinite(pre_exp) && pre_exp > 0.0f) ? pre_exp : 1.0f;
-                            mfx_temporal.reset = (reset || just_created) ? YES : NO;
+                            int cut = history_cut(&temporal_view, view);
+                            mfx_temporal.reset = (reset || just_created || cut) ? YES : NO;
                             mfx_temporal.fence = fence;
                             // Encode MetalFX into its own retained command buffer so MetalFX's
                             // internal resources, ANE handoff, and completion handler are isolated
@@ -7533,6 +7586,7 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+                if (!did_mfx) temporal_view = (struct history_view){0};
                 mfx_fg_init();
                 // Snapshot active-rect depth (as R32Float) and sanitized motion vectors
                 // in a single compute pass for live MetalFX Frame Interpolation
@@ -7595,6 +7649,7 @@ static NTSTATUS submit(void *p)
                                 fg_snap_fov = cam_fov;
                                 fg_snap_dt = cam_dt;
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
+                                fg_snapshot = view;
                                 fg_snap_reset = reset ? 1 : 0;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
                             }
