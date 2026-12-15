@@ -9,4 +9,6 @@ export WINMAC_CONSOLE="${WINMAC_CONSOLE:-series-s}" WINMAC_SET="${WINMAC_SET:-m5
 # Default to FSR 4 Lite + MetalFX FG 2x (repro-native.sh falls back cleanly to MetalFX temporal if the FSR 4 bridge is absent).
 export WINMAC_FSR4="${WINMAC_FSR4:-1}" WINMAC_FSR4_MODE="${WINMAC_FSR4_MODE:-lite}"
 export WINMAC_METALFX_FG="${WINMAC_METALFX_FG:-1}"
+# Split ring/voice locks + 2 partitioned XMA workers paired with AVX2+FMA XMA FFT.
+export WINMAC_XMA_TUNED="${WINMAC_XMA_TUNED:-1}"
 exec "$(dirname "$0")/repro-native.sh" "$@"
