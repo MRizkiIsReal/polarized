@@ -10,6 +10,8 @@ Temuan tambahan B43 (pesan error BCPack), B44 (pemilihan MSC dan bridge lama), B
 
 Lanjutan Fase 3 (`4f0a711`, `51f3cff`, `bbbb7b3`, `c2ce278`, `4b365a9`) menambahkan hash halaman tekstur 8-lane, `WINMAC_PACKET_WINDOW`, `WINMAC_TRIM_DEFER`, dan `WINMAC_METAL_AF_MIN` (seluruh switch baru default mati, lulus tes unit native + Wine), serta pembaruan GUI macOS `WinMac.app` bergaya Vodka (`6ae3995`, lulus build arm64 + Launcher/Maintenance tests). Status `B1`–`B11` tetap `OPEN` tanpa sesi runtime `.exe`.
 
+Pekerjaan lokal Fase 4 (`b171e90`, `d8c43ee`, `6a259b9`, `871e0de`, `73b743c`, lihat [astra-phase4.md](astra-phase4.md)) menambahkan `WINMAC_METAL_PRESENT_DEPTH` (default 1), `WINMAC_INPUT_POLL_MS` (default 8 ms di Rust, 4 ms di `play-m5.sh`), analisis histogram frametime & deteksi judder bimodal `--pacing` di `score-window.py` (`B4`/`B35`), serta finalisasi preset M5 16 GB Series S (`play-m5.sh`, `sets/m5-16gb-seriess.txt`, dan sinkronisasi `WinMac.app`). Status `B4`, `B5`, dan `B1`–`B11` tetap `OPEN` sampai verifikasi runtime `.exe` dan kamera 120/240 fps selesai di Fase 5.
+
 Snapshot: 2026-12-15. Basis kode `polarized` `6feb802` (pengecekan baris memakai `git show 6feb802:<path>`). Prefiks: `P:` = `polarized@6feb802`, `W:` = `sahib453/WinMac@781f76d`, `V:` = `skuza-oss/vodka@8ae22b0`, `L:` = `phase-logs/` (read-only). Referensi tracker dipisah ketat: `larpcity/larp#<n>`, `skuza-oss/vodka#<n>`, `sahib453/WinMac#<n>`. Rincian bukti ada di `docs/astra-research.md`.
 
 Baseline gameplay seluruhnya `BELUM TERUKUR` (executable game belum ada). Angka 77/82/85 % bukan bukti dan bukan kriteria status apa pun.
