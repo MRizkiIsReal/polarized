@@ -5,10 +5,12 @@ set -eu
 cd "$(dirname "$0")/../../.."
 case "${1:-gather}" in
     gather|shade|both|groups|unroll) export AMBIENT_TEST="${1:-gather}" ;;
-    *) echo "usage: $0 [gather|shade|both|groups|unroll]" >&2; exit 1 ;;
+    cache|cache-fast|cached-groups) export AMBIENT_TEST="$1" ;;
+    *) echo "usage: $0 [gather|shade|both|groups|unroll|cache|cache-fast|cached-groups]" >&2; exit 1 ;;
 esac
 mkdir -p target/metal
 {
+    case "$AMBIENT_TEST" in cache*) echo '#define BALANCED 1' ;; esac
     echo '#import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>'
@@ -16,7 +18,12 @@ mkdir -p target/metal
         /^static id<MTLComputePipelineState>/!p
     }' tools/macos/metal-bridge.sh
     cat <<'OBJC'
-enum { W = 1280, H = 720, POINT_FLOATS = 160*90*12, CELLS = 64*36, SAMPLES = 21, COPIES = 4 };
+#if BALANCED
+enum { W = 1120, H = 624 };
+#else
+enum { W = 1280, H = 720 };
+#endif
+enum { POINT_FLOATS = 160*90*12, CELLS = 64*36, SAMPLES = 21, COPIES = 4 };
 
 static int compare(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -49,30 +56,43 @@ int main(void) {
         const char *test = getenv("AMBIENT_TEST");
         BOOL groups = strcmp(test, "groups") == 0;
         BOOL unroll = strcmp(test, "unroll") == 0;
-        if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
+        BOOL tiled = strcmp(test, "cache-fast") == 0;
+        BOOL wide = strcmp(test, "cached-groups") == 0;
+        BOOL cache = tiled || wide || strcmp(test, "cache") == 0;
+        if (cache) printf("%s %dx%d on %s, %d interleaved pairs per scene\n", test, W, H, dev.name.UTF8String, SAMPLES);
+        else if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
         else if (groups) puts("Testing 8x8 vs 32x32 shading with both reciprocal paths enabled");
         else printf("Testing %s against original arithmetic\n", test);
         for (int mode = 0; mode < 2; mode++) {
             NSError *err = nil;
             MTLCompileOptions *co = [MTLCompileOptions new];
             co.mathMode = MTLMathModeSafe;
-            if (mode || groups || unroll) co.preprocessorMacros = @{
-                @"AMBIENT_UNROLL": @(unroll && mode ? 1 : 0),
+            if (mode || groups || unroll || cache) co.preprocessorMacros = @{
+                @"AMBIENT_DEPTH_CACHE": @(cache && (wide || mode) ? 1 : 0),
+                @"AMBIENT_UNROLL": @(cache || (unroll && mode) ? 1 : 0),
                 @"AMBIENT_RECIP": @(strcmp(test, "shade") != 0 ? 1 : 0),
                 @"AMBIENT_SHADE": @(strcmp(test, "gather") != 0 ? 1 : 0)
             };
+            if (tiled) {
+                NSMutableDictionary *macros = [co.preprocessorMacros mutableCopy];
+                macros[@"AMBIENT_FAST"] = @1;
+                co.preprocessorMacros = macros;
+            }
             id<MTLLibrary> lib = [dev newLibraryWithSource:@(AMBIENT_SOURCE) options:co error:&err];
             if (!lib) { NSLog(@"Library failed %@", err); return 1; }
             gather[mode] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_gather"] error:&err];
             raise[mode] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_raise"] error:&err];
             if (!gather[mode] || !raise[mode]) { NSLog(@"Pipeline failed %@", err); return 1; }
         }
-        if (groups && raise[1].maxTotalThreadsPerThreadgroup < 1024) {
+        if ((groups || cache) && (raise[1].maxTotalThreadsPerThreadgroup < (wide ? 768 : 1024) ||
+                                 (cache && raise[0].maxTotalThreadsPerThreadgroup < 1024))) {
             fprintf(stderr, "32x32 exceeds the shading pipeline limit on this device\n");
             return 4;
         }
         id<MTLBuffer> cells = [dev newBufferWithLength:(2*CELLS+2)*16 options:MTLResourceStorageModeShared];
         id<MTLBuffer> points = [dev newBufferWithLength:POINT_FLOATS*4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> samples = [dev newBufferWithLength:160*90*sizeof(float) options:MTLResourceStorageModeShared];
+        if (!samples) return 1;
         id<MTLTexture> depth = texture(dev, MTLPixelFormatR32Float);
         id<MTLTexture> light = texture(dev, MTLPixelFormatR32Uint);
         if (!cells || !points || !depth || !light || !queue) return 1;
@@ -111,12 +131,23 @@ int main(void) {
                 [e setBuffer:points offset:0 atIndex:1];
                 [e setBytes:s length:sizeof s atIndex:2];
                 [e setTexture:depth atIndex:1];
+                BOOL cached = cache && (wide || m);
+                if (cached) {
+                    if (j < 0) memset(samples.contents, 0xff, samples.length);
+                    [e setBuffer:samples offset:0 atIndex:3];
+                }
                 for (int n = 0; n < COPIES; n++)
                     [e dispatchThreadgroups:MTLSizeMake(20,45,1) threadsPerThreadgroup:MTLSizeMake(8,2,1)];
                 [e endEncoding];
                 double elapsed = finish(cmd) / COPIES;
                 if (j >= 0) { times[m][j] = elapsed; }
                 else {
+                    if (cached) for (int i = 0; i < 160*90; i++) {
+                        if (!isfinite(((float *)samples.contents)[i])) {
+                            fprintf(stderr, "invalid cached depth at %d\n", i);
+                            return 2;
+                        }
+                    }
                     // Different initial pixels expose uncovered edges in either dispatch.
                     memset(image[m], m ? 0xff : 0, sizeof image[m]);
                     [light replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:image[m] bytesPerRow:W*4];
@@ -135,9 +166,11 @@ int main(void) {
                 [e setBytes:s length:sizeof s atIndex:2];
                 [e setTexture:light atIndex:0];
                 [e setTexture:depth atIndex:1];
-                int side = groups && m ? 32 : 8;
-                [e dispatchThreadgroups:MTLSizeMake((W+side-1)/side,(H+side-1)/side,1)
-                    threadsPerThreadgroup:MTLSizeMake(side,side,1)];
+                if (cached) [e setBuffer:samples offset:0 atIndex:3];
+                int side = cache || (groups && m) ? 32 : 8;
+                int x = wide && m ? 16 : side, y = wide && m ? 48 : side;
+                [e dispatchThreadgroups:MTLSizeMake((W+x-1)/x,(H+y-1)/y,1)
+                    threadsPerThreadgroup:MTLSizeMake(x,y,1)];
                 [e endEncoding];
                 double us = finish(cmd);
                 if (j >= 0) { shade[m][j] = us; continue; }
@@ -164,7 +197,7 @@ int main(void) {
             printf("shade median %.1f -> %.1f us  ", shade[0][SAMPLES/2], shade[1][SAMPLES/2]);
             printf("scene %d  gather median %.1f -> %.1f us  max point error %.8g  changed RGB9E5 %d/%d  max steps %g\n",
                    scene, times[0][SAMPLES/2], times[1][SAMPLES/2], maxError, changed, W*H, maxSteps);
-            if ((groups || unroll) && (changed || maxError != 0)) return 3;
+            if ((groups || unroll || cache) && (changed || maxError != 0)) return 3;
             if (!lit || maxSteps > 1 || maxError > 1e-4 || changed > W*H/1000) return 3;
         }
     }
