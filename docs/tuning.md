@@ -208,6 +208,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_PACKET_WINDOW` | off | `1` raises the Metal batch merge threshold from 56,000 to 88,000 words when at least two jobs remain queued and the next is a nonempty batch. Does not wait for more work. |
 | `WINMAC_METAL_AF_MIN` | off | `2`..`16` sets a minimum anisotropic filtering floor for non-comparison trilinear and anisotropic Metal samplers (shadow and point samplers are untouched). |
 | `WINMAC_METAL_PRESENT_DEPTH` | `1` | `1`..`3` presents allowed in flight on the Metal submit worker (`1` = lowest input latency; `2` overlaps next-frame encode with GPU execution). |
+| `WINMAC_FPS_CAP` | off | `10`..`60` spaces the title's presents at least 1/n s apart (deadline-based, no catch-up), so MVFG gets an even real cadence. `20` and `30` divide 120 Hz exactly; other values still steady the real frames. |
 | `WINMAC_INPUT_POLL_MS` | `8` | `2`..`16` ms host input polling interval (lower values reduce input-to-present latency for mouse look and controls). |
 | `WINMAC_MIP_BANDS` | off | `1` splits large streamed 2D mip levels across the storage thread and up to three helpers. |
 | `WINMAC_CROWD_DENSITY` | `0.5` | How much of the title's own crowd is about, 0 to 1.5 (`0.5` or `50%`). `1` is the title's own |

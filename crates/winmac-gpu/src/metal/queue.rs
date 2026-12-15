@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
@@ -308,6 +308,19 @@ pub(crate) fn present(
         m.present(frame, size, tex_h, ov_h);
         return;
     }
+    if let Some(interval) = fps_cap() {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        let at = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let at = next_present(*last, now, interval);
+            *last = Some(at);
+            at
+        };
+        if at > now {
+            std::thread::sleep(at - now);
+        }
+    }
     {
         let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -336,6 +349,32 @@ fn present_depth() -> u64 {
         }
         depth
     })
+}
+
+/// `WINMAC_FPS_CAP=<n>` (10..=60, off unless set): the title's presents are spaced at least 1/n s apart, so the
+/// real frames reach frame generation at an even cadence instead of swinging with the scene.
+fn fps_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_fps_cap(std::env::var("WINMAC_FPS_CAP").ok().as_deref());
+        if let Some(interval) = cap {
+            tracing::info!(ms = interval.as_secs_f64() * 1000.0, "WINMAC_FPS_CAP: presents paced");
+        }
+        cap
+    })
+}
+
+fn parse_fps_cap(value: Option<&str>) -> Option<Duration> {
+    let fps = value?.trim().parse::<u32>().ok()?;
+    (10..=60).contains(&fps).then(|| Duration::from_secs_f64(1.0 / f64::from(fps)))
+}
+
+/// One interval after the last present, or now once the title fell behind (no catch-up burst).
+fn next_present(last: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    match last {
+        Some(last) if last + interval > now => last + interval,
+        _ => now,
+    }
 }
 
 /// Diagnostic (`WINMAC_METAL_SYNC=1`, off by default): each submission
@@ -1033,6 +1072,22 @@ fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fps_cap_parses_only_sane_rates_and_never_catches_up() {
+        assert_eq!(parse_fps_cap(None), None);
+        assert_eq!(parse_fps_cap(Some("0")), None);
+        assert_eq!(parse_fps_cap(Some("9")), None);
+        assert_eq!(parse_fps_cap(Some("61")), None);
+        assert_eq!(parse_fps_cap(Some("abc")), None);
+        assert_eq!(parse_fps_cap(Some(" 20 ")), Some(Duration::from_millis(50)));
+        let interval = parse_fps_cap(Some("23")).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(next_present(None, t0, interval), t0);
+        assert_eq!(next_present(Some(t0), t0 + Duration::from_millis(10), interval), t0 + interval);
+        let late = t0 + Duration::from_millis(80);
+        assert_eq!(next_present(Some(t0), late, interval), late);
+    }
 
     #[test]
     fn backlog_window_only_expands_for_ready_batches() {
