@@ -31,6 +31,8 @@ let display = [
     Option("FG_MODE", "Frame generation", "0:Off|metalfx:MetalFX|mvfg2x:MVFG 2x|mvfg3x:MVFG 3x",
            "Requires macOS 26 and MetalFX temporal. MetalFX interpolates one frame. MVFG warps frames from motion vectors. Only one mode runs at a time."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
+    Option("FG_PACE_GPU", "MVFG pacing source", "1:GPU completion cadence|0:Present interval", "Paces MVFG batches from GPU completion time rather than wall-clock present intervals."),
+    Option("METAL_DISPLAY_SYNC", "Display sync (vsync)", "1:On (no tearing)|0:Off (unlocked)", "Waits for display refresh to prevent tearing. Off lowers present wait."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
@@ -57,7 +59,8 @@ let inputOptions = [
     Option("MOUSE_DEADZONE", "Mouse dead zone", "0|0.05|0.1|0.15|0.2|0.25|0.3"),
     Option("STEER_RAMP", "Gradual steering"),
     Option("STICK_DEADZONE", "Stick dead zone", "0|0.05|0.1|0.15|0.2|0.25|0.3"),
-    Option("PAD_RUMBLE", "Controller vibration")
+    Option("PAD_RUMBLE", "Controller vibration"),
+    Option("INPUT_POLL_MS", "Input poll interval", "2:2 ms (500 Hz)|4:4 ms (250 Hz)|8:8 ms (default)|16:16 ms", "Host polling interval for mouse look, keyboard and controller input.")
 ]
 let memoryOptions = [
     Option("SET", "Memory preset", "16gb:16 GB Mac|:Off", "On by default on Macs with 16 GB of memory or less. Off skips it for experiments."),
@@ -67,6 +70,7 @@ let memoryOptions = [
     Option("METAL_AMBIENT_SHADE_UNROLL", "Paired ambient samples", "1:On|0:Off", "Processes two ambient occlusion samples per loop iteration without changing pixel output."),
     Option("PACKET_WINDOW", "Wider Metal batch merging", "1:On|0:Off", "Raises the Metal command batch merge threshold under queue backlog."),
     Option("TRIM_DEFER", "Defer busy mip cache check", "1:On|0:Off", "Defers submission-time mip cache trim up to 3 times when the mip store lock is busy."),
+    Option("METAL_PRESENT_DEPTH", "Presents in flight", "1:1 (minimum queue)|2:2 (overlap encode)|3:3", "Number of queued presents allowed on the Metal submit worker. Default 1 minimizes input latency."),
     Option("METAL_NO_APP_NAP", "Prevent App Nap"),
     Option("METAL_NO_CACHE", "Bypass shader cache"),
     Option("DIAGNOSTICS", "Build with diagnostics")
