@@ -13,7 +13,6 @@ pub const TABLES_VAR: &str = "WINMAC_BCPACK_TABLES";
 /// Output size threshold kept for compatibility with callers/benches.
 pub const PIPELINE_BYTES: usize = 256 << 10;
 
-#[cfg(test)]
 #[rustfmt::skip]
 #[allow(dead_code)]
 #[path = "bcpack/reference.rs"]
@@ -25,8 +24,14 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("WINMAC_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
+enum TablesInner {
+    Fast(fast_bcpack::Tables),
+    /// Non-MDU tables (e.g. synthetic uniform-model test tables in dstorage unit tests).
+    Custom(reference::Tables),
+}
+
 /// The format's constant tables.
-pub struct Tables(fast_bcpack::Tables);
+pub struct Tables(TablesInner);
 
 impl Tables {
     /// The tables WinMac ships with.
@@ -51,30 +56,60 @@ impl Tables {
     }
 
     pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Self, Error> {
-        if !old_bc7 || bytes.len() != TABLES_SIZE {
-            return fast_bcpack::Tables::parse(bytes).map(Self);
+        let fast = if !old_bc7 || bytes.len() != TABLES_SIZE {
+            fast_bcpack::Tables::parse(bytes)
+        } else {
+            // The legacy reader skipped the first i16 after the two widths and
+            // zero-filled the last index. Apply this before width normalization.
+            const INDICES: usize = 50 + 2;
+            const ENTRY: usize = INDICES + 32 * 2;
+            let mut patched = bytes.to_vec();
+            for entry in patched[TABLES_SIZE - 255 * ENTRY..].chunks_exact_mut(ENTRY) {
+                entry.copy_within(INDICES + 2.., INDICES);
+                entry[ENTRY - 2..].fill(0);
+            }
+            fast_bcpack::Tables::parse(&patched)
+        };
+        match fast {
+            Ok(tables) => Ok(Self(TablesInner::Fast(tables))),
+            Err(fast_err) => match reference::Tables::parse_with(bytes, old_bc7) {
+                Ok(custom) => Ok(Self(TablesInner::Custom(custom))),
+                Err(_) => Err(fast_err),
+            },
         }
-        // The legacy reader skipped the first i16 after the two widths and
-        // zero-filled the last index. Apply this before width normalization.
-        const INDICES: usize = 50 + 2;
-        const ENTRY: usize = INDICES + 32 * 2;
-        let mut patched = bytes.to_vec();
-        for entry in patched[TABLES_SIZE - 255 * ENTRY..].chunks_exact_mut(ENTRY) {
-            entry.copy_within(INDICES + 2.., INDICES);
-            entry[ENTRY - 2..].fill(0);
-        }
-        fast_bcpack::Tables::parse(&patched).map(Self)
     }
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. Ignores trailing source bytes.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    match fast_bcpack::decode(bc, src, dst, &tables.0) {
-        Err(error) if matches!(bc, 6 | 7) && !dst.is_empty() && dst.len().is_multiple_of(16) => {
-            decode_controls(bc, src, dst, &tables.0, error)
+    match &tables.0 {
+        TablesInner::Fast(fast) => match fast_bcpack::decode(bc, src, dst, fast) {
+            Err(error) if matches!(bc, 6 | 7) && !dst.is_empty() && dst.len().is_multiple_of(16) => {
+                decode_controls(bc, src, dst, fast, error)
+            }
+            result => result,
+        },
+        TablesInner::Custom(custom) => reference::decode(bc, src, dst, custom)
+            .map_err(|_| fast_bcpack::decode(0, &[], &mut [], &Tables::builtin().unwrap().fast_ref()).unwrap_err()),
+    }
+}
+
+impl Tables {
+    #[cfg(test)]
+    fn fast_ref(&self) -> &fast_bcpack::Tables {
+        match &self.0 {
+            TablesInner::Fast(t) => t,
+            TablesInner::Custom(_) => unreachable!("parity tests use MDU tables"),
         }
-        result => result,
+    }
+
+    #[cfg(not(test))]
+    fn fast_ref(&self) -> &fast_bcpack::Tables {
+        match &self.0 {
+            TablesInner::Fast(t) => t,
+            TablesInner::Custom(_) => unreachable!(),
+        }
     }
 }
 

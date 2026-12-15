@@ -86,7 +86,7 @@ fn history_boundaries_fragmentation_and_padding() {
                 let bytes = blocks * mode.block_bytes();
                 let frag = [1, 7, 64, 1024][blocks % 4];
                 let (mut src, _) =
-                    encode::synthetic(mode, blocks as u64 * 17, blocks, frag, &pair.fast.0);
+                    encode::synthetic(mode, blocks as u64 * 17, blocks, frag, pair.fast.fast_ref());
                 assert!(pair.check(bc, &src, bytes));
                 assert!(!pair.check(bc, &src[..src.len() - 1], bytes));
                 src.extend([0xff, 0, 0x10, 1, 0, 0xff, 0]);
@@ -103,7 +103,7 @@ fn every_cut_and_single_bit_flip_and_random_garbage() {
     for mode in MODES {
         let bc = mode.codec() / 4;
         let len = mode.block_bytes() * 3;
-        let (mut src, _) = encode::synthetic(mode, rng.next_u64(), 3, 17, &pair.fast.0);
+        let (mut src, _) = encode::synthetic(mode, rng.next_u64(), 3, 17, pair.fast.fast_ref());
         for i in 0..src.len() {
             assert!(!pair.check(bc, &src[..i], len));
             for bit in 0..8 {
@@ -136,7 +136,7 @@ fn all_control_pairs_including_reserved_bits_and_invalid_prefixes() {
             0
         } else {
             pair.fast
-                .0
+                .fast_ref()
                 .bc7
                 .control
                 .iter()
@@ -156,7 +156,7 @@ fn all_control_pairs_including_reserved_bits_and_invalid_prefixes() {
             let valid = if bc == 6 {
                 code & 31 < 14
             } else {
-                pair.fast.0.bc7.control[usize::from(code & 511)].is_some()
+                pair.fast.fast_ref().bc7.control[usize::from(code & 511)].is_some()
             };
             assert_eq!(pair.check(bc, &src, 48), valid, "control {code}");
         }
@@ -167,7 +167,7 @@ fn all_control_pairs_including_reserved_bits_and_invalid_prefixes() {
 fn large_bc7_exceeds_retained_scratch_then_decodes_a_small_request() {
     let pair = Pair::new(false);
     for blocks in [262_145, 7] {
-        let (src, _) = encode::synthetic(Mode::Bc7, 0xbca7, blocks, 1024, &pair.fast.0);
+        let (src, _) = encode::synthetic(Mode::Bc7, 0xbca7, blocks, 1024, pair.fast.fast_ref());
         assert!(pair.check(7, &src, blocks * 16));
     }
 }
