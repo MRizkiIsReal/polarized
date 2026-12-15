@@ -99,4 +99,26 @@ for rays in 0 compute 1 hybrid; do
     check 1/1/1/0 RAYS="$rays" WINMAC_METALFX_FG_GUARD=0
     check 1/1/0/1 RAYS="$rays" WINMAC_METALFX_FG_PRESERVE=0
 done
-echo 'Lighting, render scale and frame generation defaults and overrides passed'
+# Exercise the M5 launcher with a stub Wine entry point and a two-part bridge.
+cp "$root/tools/macos/play-m5.sh" "$dir/"
+mkdir -p "$dir/fsr4" "$fixture/target/metal-fsr4/x86_64-unix" "$fixture/target/metal-fsr4/x86_64-windows"
+touch "$dir/metal-bridge.sh" "$dir/fsr4/build.sh"
+so="$fixture/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+dll="$fixture/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
+echo stub > "$dll"
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+printf '%s/%s/%s/%s/%s/%s/%s\n' "${WINEDLLPATH%%:*}" "$WINMAC_SET" "$WINMAC_CONSOLE" "$WINMAC_FSR4_MODE" "$WINMAC_METALFX_FG" "$WINMAC_XMA_TUNED" "$WINMAC_SUBRENDER_WORKERS"
+STUB
+m5() {
+    env -i HOME="$fixture" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@" "$dir/play-m5.sh" test.exe
+}
+base="$(cd "$fixture" && pwd)/target/metal"
+defaults=m5-16gb-seriess/series-s/lite/1/1/auto
+test "$(m5)" = "$base/$defaults"
+echo stub > "$so"
+test "$(m5)" = "$base-fsr4/$defaults"
+test "$(m5 WINMAC_FSR4=0 WINMAC_METALFX_FG=0 WINMAC_XMA_TUNED=0 WINMAC_SUBRENDER_WORKERS=5)" = "$base/m5-16gb-seriess/series-s/lite/0/0/5"
+touch -t 200001010000 "$so"
+test "$(m5)" = "$base/$defaults"
+echo 'Lighting, M5 bridge selection, render scale and frame generation defaults and overrides passed'

@@ -11,7 +11,7 @@ mkdir -p "$fixture/tools/macos" "$fixture/bin" "$prefix/bin" "$loader" \
 
 # Keep the fixture's Cargo shim ahead of the system tools.
 sed '/^export PATH=.*rustup\/bin:/d' "$root/tools/macos/winmac.sh" > "$fixture/tools/macos/winmac.sh"
-printf '#!/bin/sh\nexit 0\n' > "$prefix/bin/wine"
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "${WINMAC_MSC_LIB:-}"' > "$prefix/bin/wine"
 touch "$loader/wine" "$loader/wine-preloader"
 cat > "$fixture/bin/cargo" <<'CARGO'
 #!/bin/sh
@@ -30,14 +30,18 @@ CODESIGN
 chmod +x "$prefix/bin/wine" "$fixture/bin/cargo" "$fixture/bin/codesign"
 
 launch() {
-    WINE="$prefix/bin/wine" PATH="$fixture/bin:/usr/bin:/bin" \
-        WINMAC_GPU= WINMAC_SET= SIGNING_LOG="$fixture/signing.log" \
+    WINE="${1:-$prefix/bin/wine}" PATH="$fixture/bin:/usr/bin:/bin" \
+        WINMAC_GPU=metal WINMAC_SET= SIGNING_LOG="$fixture/signing.log" \
         sh "$fixture/tools/macos/winmac.sh" --version
 }
 
-launch
+unset WINMAC_MSC_LIB
+msc=lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib
+test "$(launch)" = "$prefix/bin/../$msc"
 test -f "$loader/wine-preloader.signed"
 cp "$fixture/signing.log" "$fixture/first-launch.log"
-launch
+test "$(WINMAC_MSC_LIB=/custom launch)" = /custom
 cmp "$fixture/first-launch.log" "$fixture/signing.log"
+mv "$prefix" "$fixture/other wine"
+test "$(launch "$fixture/other wine/bin/wine")" = "$fixture/other wine/bin/../$msc"
 printf '%s\n' 'Wine signing: preloader signed once'

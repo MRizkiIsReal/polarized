@@ -13,13 +13,15 @@ case "${WINMAC_FSR4:-0}" in
     1|412)
         if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
-            if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
-                                      [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
-                echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
-            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
-                BRIDGE_DIR=metal-fsr4
-            else
+            fsr_so="$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+            if [ ! -s "$fsr_so" ] || [ ! -s "$fsr_dll" ]; then
                 echo "repro-native: FSR 4 is not installed (sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+            elif [[ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ||
+                    "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_so" ||
+                    "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_so" ]]; then
+                echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
+            else
+                BRIDGE_DIR=metal-fsr4
             fi
         fi
         export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
@@ -30,7 +32,6 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
 d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
 export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
-d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1

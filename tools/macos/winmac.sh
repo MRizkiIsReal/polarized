@@ -33,6 +33,10 @@ fi
 # D3DMetal ships: CrossOver's own compiler refuses it, and without it the
 # one-thread form runs instead. A WINMAC_HELPER_DXC already set wins.
 DXC_LIB="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib"
+# Use the same Wine installation for both compilers, including cached Wine.
+if [ "${WINMAC_GPU:-}" = metal ] && [ -z "${WINMAC_MSC_LIB+x}" ]; then
+    export WINMAC_MSC_LIB="${DXC_LIB%/*}/libmetalirconverter.dylib"
+fi
 if [ -z "${WINMAC_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
     # A build product of this checkout, as its target/ holds them.
     helper="$ROOT/target/dxc-d3dmetal"
