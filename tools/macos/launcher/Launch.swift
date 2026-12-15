@@ -177,14 +177,16 @@ struct Settings: Codable {
         switch option.id {
         case "WINMAC_CONSOLE": !Self.isConstrainedMemory(physicalMemory) || value != "series-x"
         case "WINMAC_OUTPUT": supportsOutput(value, physicalMemory: physicalMemory)
+        case "RAYS": !Self.isConstrainedMemory(physicalMemory) || value == "0"
         default: true
         }
     }
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
+    var lightingMode: String? { Self.isConstrainedMemory() ? "0" : values["RAYS"] }
 
     var lightingHint: String {
-        switch values["RAYS"] ?? (Self.isConstrainedMemory() ? "0" : nil) {
+        switch lightingMode {
         case "0": "Usually fastest overall. Even fill lighting without ray tracing."
         case "1": "Usually the fastest ray tracing on supported Macs. Uses Metal ray queries."
         case "compute": "Slower ray tracing without hardware ray queries. Try 1280 × 720 for better performance."
@@ -204,7 +206,7 @@ struct Settings: Codable {
 
     func active(physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> [Option] {
         var options = quick + display + world + inputOptions + memoryOptions
-        switch values["RAYS"] ?? (Self.isConstrainedMemory(physicalMemory) ? "0" : nil) {
+        switch Self.isConstrainedMemory(physicalMemory) ? "0" : values["RAYS"] {
         case "compute": options += compute
         case "hybrid": options += hybrid
         default: break
@@ -234,13 +236,13 @@ struct Settings: Codable {
             // Series X and the larger outputs do not fit; the 16 GB preset is on unless it is switched off.
             result["WINMAC_CONSOLE"] = "series-s"
             result["WINMAC_SET"] = result["WINMAC_SET"] ?? "16gb"
-            result["RAYS"] = result["RAYS"] ?? "0"
+            result["RAYS"] = "0"
             result["WINMAC_UPSCALER_MODE"] = result["WINMAC_UPSCALER_MODE"] ?? "balanced"
             if !(result["WINMAC_OUTPUT"].map { supportsOutput($0, physicalMemory: physicalMemory) } ?? false) {
                 result["WINMAC_OUTPUT"] = "1920x1080"
             }
         }
-        if hardwareRays {
+        if !small && hardwareRays {
             result["RAYS_PLUS"] = "1"
             for key in ignoredOverrides { result.removeValue(forKey: key) }
         }

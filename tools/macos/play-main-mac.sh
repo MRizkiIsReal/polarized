@@ -29,6 +29,13 @@ rays_default=0
 if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
   rays_default=1
 fi
+if [ "${WINMAC_SET:-}" = m5-16gb-seriess ]; then export RAYS=0; fi
+if [ "${RAYS:-}" = 0 ]; then
+  # "all" in ray_skip.rs omits shadow. Block both builders and inherited tracing packs.
+  export WINMAC_METAL_RT=0 WINMAC_BVH_BUILDER=0 WINMAC_STRUCTURE_VIEWS=0
+  export WINMAC_RAY_SKIP=resolve,activate,shadow WINMAC_SHADER_REPLACE=0
+  unset RAYS_PLUS WINMAC_SHADER_REPLACE_DIR
+fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
   case "${RAYS:-$rays_default}" in
     0) ;;

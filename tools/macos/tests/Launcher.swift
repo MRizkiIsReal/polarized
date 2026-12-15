@@ -120,7 +120,7 @@ struct LauncherTests {
         precondition(settings.environment(physicalMemory: big)["WINMAC_SHADER_REPLACE"] == "off")
         settings.extra = [:]
         let fill = try run(settings.process(root: repo, physicalMemory: big))
-        precondition(fill == "0\n\n\nactivate,shadow\n\n")
+        precondition(fill == "0\n\n0\nresolve,activate,shadow\n0\n")
         settings.values["RAYS"] = "compute"
         let compute = try run(settings.process(root: repo, physicalMemory: big))
         precondition(compute.hasPrefix("compute\n\n\n0\n") && compute.split(separator: ",").count == 8)
@@ -193,7 +193,10 @@ struct LauncherTests {
         precondition(make(["WINMAC_SET": ""]).environment(physicalMemory: small)["WINMAC_SET"] == "")
         precondition(make(["WINMAC_SET": ""]).command(physicalMemory: small).contains("WINMAC_SET=''"))
         for rays in ["1", "compute", "hybrid"] {
-            precondition(make(["RAYS": rays]).environment(physicalMemory: small)["RAYS"] == rays)
+            let saved = make(["RAYS": rays], extra: ["WINMAC_METAL_RT": "only", "WINMAC_BVH_BUILDER": "1"])
+            precondition(saved.environment(physicalMemory: small)["RAYS"] == "0")
+            precondition(!saved.allowsChoice(option: quick[2], value: rays, physicalMemory: small))
+            precondition(saved.environment(physicalMemory: big)["RAYS"] == rays)
         }
         for mode in ["quality", "59%", "66%"] {
             precondition(make(["WINMAC_UPSCALER_MODE": mode]).environment(physicalMemory: small)["WINMAC_UPSCALER_MODE"] == mode)

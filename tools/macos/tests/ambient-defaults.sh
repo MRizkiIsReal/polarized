@@ -50,7 +50,7 @@ check "2/$pack/unset" RAYS=compute WINMAC_BVH_BRANCH=2
 check "4/$pack/unset" RAYS=compute WINMAC_BVH_BRANCH=4
 check 3/unset/unset RAYS=compute WINMAC_COMPUTE_PACK=0
 check unset/unset/unset
-check unset/unset/unset RAYS=0 WINMAC_COMPUTE_PACK=1
+check unset/0/0 RAYS=0 WINMAC_COMPUTE_PACK=1
 check 3/0123456789abcdef/unset RAYS=compute WINMAC_SHADER_REPLACE=0123456789abcdef
 check 3/0/unset RAYS=compute WINMAC_SHADER_REPLACE=0
 check "3/$pack/unset" RAYS=compute WINMAC_COMPUTE_PACK=1
@@ -122,3 +122,10 @@ test "$(m5 WINMAC_FSR4=0 WINMAC_METALFX_FG=0 WINMAC_XMA_TUNED=0 WINMAC_SUBRENDER
 touch -t 200001010000 "$so"
 test "$(m5)" = "$base/$defaults"
 echo 'Lighting, M5 bridge selection, render scale and frame generation defaults and overrides passed'
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+echo "$RAYS/$WINMAC_METAL_RT/$WINMAC_BVH_BUILDER/$WINMAC_STRUCTURE_VIEWS/$WINMAC_RAY_SKIP/$WINMAC_SHADER_REPLACE/${WINMAC_SHADER_REPLACE_DIR-unset}/$WINMAC_AMBIENT"
+STUB
+for mode in 1 compute hybrid; do
+    test "$(m5 RAYS="$mode" WINMAC_METAL_RT=only WINMAC_BVH_BUILDER=keep WINMAC_STRUCTURE_VIEWS=1 WINMAC_RAY_SKIP=0 WINMAC_SHADER_REPLACE_DIR=/tmp WINMAC_SHADER_REPLACE=0123456789abcdef)" = "0/0/0/0/resolve,activate,shadow/0/unset/estimate"
+done

@@ -144,7 +144,7 @@ struct Launcher: View {
                     }
                     Spacer()
                     Picker(opt.name, selection: Binding<String?>(
-                        get: { s.settings.values[opt.id] }, set: { selection in
+                        get: { opt.id == "RAYS" ? s.settings.lightingMode : s.settings.values[opt.id] }, set: { selection in
                             s.settings.values[opt.id] = selection
                             if let size = s.settings.values["WINMAC_OUTPUT"], let output = quick.first(where: { $0.id == "WINMAC_OUTPUT" }),
                                !s.settings.allowsChoice(option: output, value: size) {
@@ -188,7 +188,7 @@ struct Launcher: View {
             }
             heading("Launch options")
             options(quick)
-            switch s.settings.values["RAYS"] {
+            switch s.settings.lightingMode {
             case "compute": options(compute)
             case "1":
                 Label("Replacement shaders on · 64 tracing shaders and 8 helpers", systemImage: "checkmark.circle.fill")
@@ -432,7 +432,7 @@ struct Launcher: View {
                     Text("No extra switches found. Use the regular controls for built-in options or type a full WINMAC_ name to add a custom switch.").foregroundStyle(.secondary)
                 }
             }
-            if s.settings.hardwareRays {
+            if s.settings.lightingMode == "1" {
                 Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(mint)
             }
             LazyVStack(spacing: 12) {
