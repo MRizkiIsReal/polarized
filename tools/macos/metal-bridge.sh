@@ -6148,6 +6148,9 @@ static const char *AMBIENT_SOURCE =
     "            float invRadius2 = 1.0f / (s.radius * s.radius);\n"
     "#endif\n"
     "            const int N = 12;\n"
+    "#if AMBIENT_SHADE_UNROLL\n"
+    "#pragma clang loop unroll_count(2)\n"
+    "#endif\n"
     "            for (int i = 0; i < N; i++) {\n"
     "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
     "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
@@ -6307,6 +6310,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         if (reuse && !strcmp(reuse, "1") && made[3] && made[4]) {
             NSMutableDictionary *macros = [co.preprocessorMacros mutableCopy];
             macros[@"AMBIENT_DEPTH_CACHE"] = @1;
+            const char *pairs = getenv("WINMAC_METAL_AMBIENT_SHADE_UNROLL");
+            if (pairs && !strcmp(pairs, "1")) macros[@"AMBIENT_SHADE_UNROLL"] = @1;
             co.preprocessorMacros = macros;
             id<MTLLibrary> cached = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
             id<MTLFunction> gather = [cached newFunctionWithName:names[3]];

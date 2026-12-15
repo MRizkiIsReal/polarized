@@ -5,8 +5,8 @@ set -eu
 cd "$(dirname "$0")/../../.."
 case "${1:-gather}" in
     gather|shade|both|groups|unroll) export AMBIENT_TEST="${1:-gather}" ;;
-    cache|cache-fast|cached-groups) export AMBIENT_TEST="$1" ;;
-    *) echo "usage: $0 [gather|shade|both|groups|unroll|cache|cache-fast|cached-groups]" >&2; exit 1 ;;
+    cache|cache-fast|cached-groups|cached-pairs) export AMBIENT_TEST="$1" ;;
+    *) echo "usage: $0 [gather|shade|both|groups|unroll|cache|cache-fast|cached-groups|cached-pairs]" >&2; exit 1 ;;
 esac
 mkdir -p target/metal
 {
@@ -58,7 +58,8 @@ int main(void) {
         BOOL unroll = strcmp(test, "unroll") == 0;
         BOOL tiled = strcmp(test, "cache-fast") == 0;
         BOOL wide = strcmp(test, "cached-groups") == 0;
-        BOOL cache = tiled || wide || strcmp(test, "cache") == 0;
+        BOOL pairs = strcmp(test, "cached-pairs") == 0;
+        BOOL cache = tiled || wide || pairs || strcmp(test, "cache") == 0;
         if (cache) printf("%s %dx%d on %s, %d interleaved pairs per scene\n", test, W, H, dev.name.UTF8String, SAMPLES);
         else if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
         else if (groups) puts("Testing 8x8 vs 32x32 shading with both reciprocal paths enabled");
@@ -68,7 +69,8 @@ int main(void) {
             MTLCompileOptions *co = [MTLCompileOptions new];
             co.mathMode = MTLMathModeSafe;
             if (mode || groups || unroll || cache) co.preprocessorMacros = @{
-                @"AMBIENT_DEPTH_CACHE": @(cache && (wide || mode) ? 1 : 0),
+                @"AMBIENT_DEPTH_CACHE": @(cache && (wide || pairs || mode) ? 1 : 0),
+                @"AMBIENT_SHADE_UNROLL": @(pairs && mode ? 1 : 0),
                 @"AMBIENT_UNROLL": @(cache || (unroll && mode) ? 1 : 0),
                 @"AMBIENT_RECIP": @(strcmp(test, "shade") != 0 ? 1 : 0),
                 @"AMBIENT_SHADE": @(strcmp(test, "gather") != 0 ? 1 : 0)
@@ -131,7 +133,7 @@ int main(void) {
                 [e setBuffer:points offset:0 atIndex:1];
                 [e setBytes:s length:sizeof s atIndex:2];
                 [e setTexture:depth atIndex:1];
-                BOOL cached = cache && (wide || m);
+                BOOL cached = cache && (wide || pairs || m);
                 if (cached) {
                     if (j < 0) memset(samples.contents, 0xff, samples.length);
                     [e setBuffer:samples offset:0 atIndex:3];
