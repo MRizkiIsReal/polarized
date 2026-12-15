@@ -118,6 +118,12 @@ mod list_bench;
 #[cfg(windows)]
 mod memory;
 mod mip_bias;
+
+/// Translation settings shared by a launch and its offline shader pass.
+#[cfg(windows)]
+pub fn shader_warmup_key() -> &'static [u8; 32] {
+    shader_cache::translation_build(shader_cache::runtime_options())
+}
 #[cfg(windows)]
 mod native_metal;
 // mac: the recorder's `format reads` reason, worked out per bind

@@ -34,8 +34,8 @@ let display = [
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
-    Option("PREWARM", "Prepare Metal cache", "1:Before launch|only:Prepare only|0:Off",
-           "Compile shaders and pipelines ahead of play. Switch off after preparation to reuse the cache."),
+    Option("PREWARM", "Shader cache", "1:Rescan before launch|only:Prepare only|0:Off",
+           "Shaders are translated before the game starts (once; later launches skip it). Metal builds pipelines during play."),
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
     Option("METAL_HUD_SCALE", "Counter size", "1|2|3|4|5|6"),
     Option("SETTINGS_MENU", "In-game settings (F10)")
@@ -99,6 +99,7 @@ struct Settings: Codable {
         case "WINMAC_SET": return small ? "16 GB Mac (default)" : "Off (default)"
         case "WINMAC_FG_MODE": return "MetalFX (default)"
         case "WINMAC_KEYS": return "On (default)"
+        case "WINMAC_PREWARM": return "Automatic (default)"
         default: return "Default"
         }
     }

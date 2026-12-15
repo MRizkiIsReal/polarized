@@ -14,13 +14,13 @@ final class Prewarm: NSObject, NSWindowDelegate {
     let parent: pid_t
     var pending = Data()
     var finished = false
-    let pattern = try! NSRegularExpression(pattern: #"(\d+) of (\d+) (containers|pipelines to make)"#)
+    let pattern = try! NSRegularExpression(pattern: #"(\d+) of (\d+) containers"#)
 
     init(file: FileHandle, parent: pid_t) {
         self.file = file
         self.parent = parent
         super.init()
-        panel.title = "WinMac • Metal preparation"
+        panel.title = "WinMac • Shader pack"
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         let content = panel.contentView!
@@ -48,39 +48,29 @@ final class Prewarm: NSObject, NSWindowDelegate {
             bar.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         panel.center()
-        panel.makeKeyAndOrderFront(nil)
     }
 
     func update(_ line: String) {
         if line.hasPrefix("WINMAC_END ") {
             finished = true
             let ok = line == "WINMAC_END 0"
-            stage.stringValue = ok ? "Preparation finished" : "Preparation failed"
+            stage.stringValue = ok ? "Shader pack processed" : "Preparation failed"
             percent.stringValue = ""
             bar.isHidden = true
-            counts.stringValue = ok ? "Metal cache saved" : "See the launch log for details."
+            counts.stringValue = ok ? "Metal builds pipelines during play." : "See the launch log for details."
             detail.stringValue = ""
             if ok { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) } }
             return
-        }
-        if line.contains(": shader pack, ") {
-            stage.stringValue = "Matching pipeline states"
-            percent.stringValue = ""
-            counts.stringValue = "Reading graphics and compute records…"
-            bar.isIndeterminate = true
-            bar.startAnimation(nil)
         }
         let text = line as NSString
         guard let m = pattern.firstMatch(in: line, range: NSRange(location: 0, length: text.length)),
               let done = Int(text.substring(with: m.range(at: 1))),
               let total = Int(text.substring(with: m.range(at: 2))), total > 0 else { return }
-        let shader = text.substring(with: m.range(at: 3)) == "containers"
-        stage.stringValue = shader ? "Preparing shaders" : "Building Metal pipelines"
+        stage.stringValue = "Processing shader pack"
         let value = Double(done) / Double(total) * 100
         percent.stringValue = "\(Int(value))%"
         counts.stringValue = "\(done.formatted()) of \(total.formatted())   ·   \((total - done).formatted()) left"
-        detail.stringValue = shader ? "Step 1 of 2   ·   Checking and translating shaders" :
-            (done == total ? "Saving the Metal archive…" : "Step 2 of 2   ·   Checking and compiling pipeline states")
+        detail.stringValue = "Metal pipelines are built separately during play."
         bar.stopAnimation(nil)
         bar.isIndeterminate = false
         bar.doubleValue = value
@@ -107,5 +97,7 @@ app.setActivationPolicy(.regular)
 let observer = Prewarm(file: file, parent: parent)
 observer.poll()
 Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in observer.poll() }
+if observer.finished { exit(0) }
+observer.panel.makeKeyAndOrderFront(nil)
 app.activate(ignoringOtherApps: true)
 app.run()

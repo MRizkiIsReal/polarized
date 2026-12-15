@@ -12,15 +12,42 @@ export WINMAC_PREWARM_WINDOW=0
 cat > fake-wine <<'RUN'
 #!/bin/bash
 set -eu
-[[ $WINMAC_OFFLINE_PIPELINES == 1 && $* == 'app translate --cache --pipelines --jobs 4 Test Pack' ]]
-echo 'containers   10 in 1.3 s: 9 already cached, 0 translated, 1 refused'
-echo "Metal pipelines: 10 of 10 resolved, 0 skipped, 10 archive hits, 0 added, 0 write failures, saved=$SAVED"
+[[ $WINMAC_PREWARM == auto && $# == 6 && $* == 'app translate --cache --jobs 4 Test Pack' ]]
+case "$RESULT" in
+    cold|cached)
+        n=0
+        if [[ $RESULT == cold ]]; then n=2; fi
+        for done in 2 4; do
+            echo "test: $done of 10 containers (20%), 2 s; all files so far: 2 cached, $n translated, 0 refused"
+        done
+        echo 'containers   10 in 2.3 s: 8 already cached, 2 translated, 0 refused' ;;
+    fresh) echo 'containers   10 in 1.3 s: 0 already cached, 9 translated, 1 refused' ;;
+    ready) echo 'Shader pack scan skipped (previously processed). Metal pipelines are built during play.' ;;
+    empty) echo 'containers   10 in 1.3 s: 0 already cached, 0 translated, 10 refused' ;;
+esac
 exit "$STATUS"
 RUN
 chmod +x fake-wine
-run() { bash tools/macos/prewarm-metal.sh ./fake-wine app "Test Pack" 4; }
-SAVED=1 STATUS=0 run
+run() { WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh ./fake-wine app "Test Pack" 4; }
+RESULT=fresh STATUS=0 run
+RESULT=ready STATUS=0 run
 grep -q '^WINMAC_END 0' target/prewarm.*
-if SAVED=0 STATUS=0 run; then exit 1; fi
-if SAVED=1 STATUS=7 run; then exit 1; else [[ $? == 7 ]]; fi
+if RESULT=empty STATUS=0 run; then exit 1; fi
+if RESULT=fresh STATUS=7 run; then exit 1; else [[ $? == 7 ]]; fi
 grep -q '^WINMAC_END 7' target/prewarm.*
+
+# A cache hit or a scan with no translations should never trigger a popup.
+cat > target/prewarm-window <<'WINDOW'
+#!/bin/bash
+echo "$RESULT" >> target/shown
+WINDOW
+chmod +x target/prewarm-window
+export WINMAC_PREWARM_WINDOW=1
+RESULT=ready STATUS=0 run
+RESULT=cached STATUS=0 run
+RESULT=cold STATUS=0 run
+for i in {1..30}; do
+    [[ -s target/shown ]] && break
+    sleep 0.1
+done
+[[ $(cat target/shown) == cold ]]
