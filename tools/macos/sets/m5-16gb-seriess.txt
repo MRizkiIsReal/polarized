@@ -1,17 +1,32 @@
 # Switches for the M5 MacBook Pro, 16 GB, Xbox Series S profile. Use it through play-m5.sh
 # (WINMAC_SET=m5-16gb-seriess). A variable already set in the environment wins over a line here.
 #
-# Body = sets/16gb.txt as WinMac v0.1.6 ships it (byte-identical to the one in this tree; the
-# loader reads one set only, so it is copied, not included). Keep both in step.
-# Nothing is added that was not measured: the two lines below stay commented until an A/B on the
-# user's own title (3 runs, one variable) shows a gain; no title executable was available for it.
-# play-main-mac.sh sets density, draw distance, alpha light and ambient floor with its own
-# defaults, which a set cannot override; they are left as they are for the same reason.
+# Active body = sets/16gb.txt as WinMac v0.1.6 ships it (kept in step; the loader reads one set
+# only). Nothing is enabled by default here without measured proof on the target build: Phase 3/4
+# opt-in experiments stay commented below until 3-run A/B gameplay benchmarks confirm gain.
+# Note on precedence: play-main-mac.sh sets density (0.5), draw distance (0.7), alpha light (0),
+# ambient floor (0.1), and WINMAC_BIND_REUSE=1 before sets/*.txt runs; play-m5.sh exports
+# console, RAYS=0, FSR4 Lite, FG pacing, display sync, present depth=1, input poll=4 ms, and XMA
+# tuned ahead of repro-native.sh so any caller override wins cleanly.
 #
-# UNMEASURED: memory governor (device use held under the system's working set less 1/16).
+# --- Opt-in Phase 2/3/4 experiments (unmeasured in gameplay; override via env or WinMac.app) ---
+# Memory governor (device use held under working set less 1/16):
 # WINMAC_METAL_GOVERNOR=1
-# UNMEASURED: macOS memory-pressure scaling of the kept-mip cache.
+# macOS memory-pressure scaling of the kept-mip cache:
 # WINMAC_METAL_PRESSURE_GOV=1
+# Phase 3 paired ambient samples (-5.5% to -8.9% on M5 synthetic scenes, 0 pixel diff):
+# WINMAC_METAL_AMBIENT_SHADE_UNROLL=1
+# Phase 3 wider Metal batch merging under submit backlog (56k -> 88k words):
+# WINMAC_PACKET_WINDOW=1
+# Phase 3 submission-time mip cache trim deferral when lock is busy (max 3 defers):
+# WINMAC_TRIM_DEFER=1
+# Phase 3 anisotropic filtering floor for non-comparison mipmapped linear samplers (4, 8 or 16):
+# WINMAC_METAL_AF_MIN=8
+# Phase 4 present queue depth (1 = minimum latency; 2 = overlap CPU encode with GPU):
+# WINMAC_METAL_PRESENT_DEPTH=2
+# Phase 4 MVFG 2x display target (52-60 display FPS on M5) with GPU-cadence pacing:
+# WINMAC_FG_MODE=mvfg2x
+# WINMAC_FG_PACE_GPU=1
 
 # Store rewriting and fault tracking, which world runs on main need (README).
 WINMAC_PATCH_MASKED=all

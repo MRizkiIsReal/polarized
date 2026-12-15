@@ -129,3 +129,12 @@ STUB
 for mode in 1 compute hybrid; do
     test "$(m5 RAYS="$mode" WINMAC_METAL_RT=only WINMAC_BVH_BUILDER=keep WINMAC_STRUCTURE_VIEWS=1 WINMAC_RAY_SKIP=0 WINMAC_SHADER_REPLACE_DIR=/tmp WINMAC_SHADER_REPLACE=0123456789abcdef)" = "0/0/0/0/resolve,activate,shadow/0/unset/estimate"
 done
+# Fase 4 pacing & input latency defaults and MVFG 2x auto-pacing
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+printf '%s/%s/%s/%s/%s\n' "$WINMAC_METAL_DISPLAY_SYNC" "$WINMAC_METAL_PRESENT_DEPTH" "$WINMAC_INPUT_POLL_MS" "$WINMAC_METALFX_FG" "${WINMAC_FG_PACE_GPU-unset}"
+STUB
+test "$(m5)" = "1/1/4/1/unset"
+test "$(m5 WINMAC_FG_MODE=mvfg2x)" = "1/1/4/0/1"
+test "$(m5 WINMAC_FG_MODE=mvfg2x WINMAC_FG_PACE_GPU=0 WINMAC_METAL_PRESENT_DEPTH=2 WINMAC_INPUT_POLL_MS=8 WINMAC_METAL_DISPLAY_SYNC=0)" = "0/2/8/0/0"
+echo 'Fase 4 pacing and input latency defaults passed'
