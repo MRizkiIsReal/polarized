@@ -7,6 +7,24 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [winmac arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md).
+# Frame generation (WINMAC_METALFX_FG / WINMAC_FG_MODE) stays selectable with FSR 4 (WinMac 2d891d0).
+case "${WINMAC_FSR4:-0}" in
+    1|412)
+        if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
+            fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
+            if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
+                                      [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
+                echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
+            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
+                BRIDGE_DIR=metal-fsr4
+            else
+                echo "repro-native: FSR 4 is not installed (sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+            fi
+        fi
+        export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
+        ;;
+esac
 BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
