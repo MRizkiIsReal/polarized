@@ -167,9 +167,12 @@ static void init_cache(void)
 }
 
 static _Atomic u64 archive_hits, archive_added, archive_failed;
+// One bad pipeline makes serializeToURL fail for the whole archive, and retrying
+// re-writes hundreds of MB under the writer lock. Stop after the first failure.
+static _Atomic int archive_save_broken;
 static void save_archive_now(void)
 {
-    if (!archive_path) return;
+    if (!archive_path || atomic_load(&archive_save_broken)) return;
     pthread_rwlock_wrlock(&archive_lock);
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) { pthread_rwlock_unlock(&archive_lock); return; }
@@ -193,8 +196,9 @@ static void save_archive_now(void)
             }
         }
     } else {
-        fprintf(stderr, "winmac_metal: archive save failed: %s\n", err.localizedDescription.UTF8String);
-        atomic_fetch_add(&archive_dirty_count, dirty);
+        fprintf(stderr, "winmac_metal: archive save failed, further saves disabled: %s\n",
+                err.localizedDescription.UTF8String);
+        atomic_store(&archive_save_broken, 1);
         unlink(tmp.UTF8String);
     }
     pthread_rwlock_unlock(&archive_lock);
