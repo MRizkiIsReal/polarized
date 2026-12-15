@@ -582,10 +582,32 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
                 .iter()
                 .position(|b| *b == name)
                 .ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_payload(&version.blob(i), &c.dir)?;
             Ok((name, data))
         })
         .collect()
+}
+
+/// One blob's bytes. The public blob records hold a 32-bit size, so a larger
+/// file is refused rather than truncated, and the read is bounded by the size
+/// seen at the start: a file that grows meanwhile is refused too. Size and
+/// bounded read checks follow vodka's #1324 (borxR).
+fn read_payload(path: &Path, dir: &Path) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| io_error(dir, &e))?;
+    let expected = file.metadata().map_err(|e| io_error(dir, &e))?.len();
+    let size = u32::try_from(expected).map_err(|_| {
+        tracing::warn!(dir = %dir.display(), expected, "game save: blob past 4 GiB");
+        NO_ACCESS
+    })? as usize;
+    let mut data = Vec::new();
+    data.try_reserve_exact(size + 1).map_err(|_| NO_ACCESS)?;
+    file.take(expected + 1).read_to_end(&mut data).map_err(|e| io_error(dir, &e))?;
+    if data.len() != size {
+        tracing::warn!(dir = %dir.display(), "game save: blob changed size while read");
+        return Err(NO_ACCESS);
+    }
+    Ok(data)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -816,10 +838,12 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        // A blob past 4 GiB cannot be read (see `read_payload`), so it is not listed.
+        let Ok(size) = u32::try_from(size) else { continue };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1689,5 +1713,26 @@ mod tests {
         assert_eq!(update(root, "two", &[("b", Some("new b"))]), NO_ACCESS);
         assert_eq!(std::fs::read(slot.join("v1/0")).unwrap(), b"old a");
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn a_blob_past_four_gib_is_refused_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let blob = container_dir(root, "Slot").join("v1/0");
+        // A sparse file: no disk or memory is used for the hole.
+        std::fs::File::options().write(true).open(&blob).unwrap().set_len(u64::from(u32::MAX) + 1).unwrap();
+        let c = Provider { root: root.into() }.container("Slot");
+        assert_eq!(read(&c, None).err(), Some(NO_ACCESS));
+    }
+
+    #[test]
+    fn a_blob_reads_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let c = Provider { root: root.into() }.container("Slot");
+        assert_eq!(read(&c, None).unwrap(), vec![("a".to_string(), b"old a".to_vec())]);
     }
 }
