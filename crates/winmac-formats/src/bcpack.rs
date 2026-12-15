@@ -1,7 +1,7 @@
 //! BCPack texture decoding via `fast-bcpack` 0.2.0 (vodka#470, MIT/Apache-2.0).
 //! BC2 needs separate tables that the title does not use.
 
-pub use fast_bcpack::{Error, TABLES_SIZE};
+pub use fast_bcpack::TABLES_SIZE;
 use fast_bcpack::{bc6h, bc7, format::Mode, rans};
 
 /// The tables WinMac ships with (see [`Tables::parse`]).
@@ -17,6 +17,23 @@ pub const PIPELINE_BYTES: usize = 256 << 10;
 #[allow(dead_code)]
 #[path = "bcpack/reference.rs"]
 mod reference;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Fast(fast_bcpack::Error),
+    Custom(reference::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fast(e) => e.fmt(f),
+            Self::Custom(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// `WINMAC_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before
 /// the fix (skip the word after the widths, 31 indices), for an A/B.
@@ -74,7 +91,7 @@ impl Tables {
             Ok(tables) => Ok(Self(TablesInner::Fast(tables))),
             Err(fast_err) => match reference::Tables::parse_with(bytes, old_bc7) {
                 Ok(custom) => Ok(Self(TablesInner::Custom(custom))),
-                Err(_) => Err(fast_err),
+                Err(_) => Err(Error::Fast(fast_err)),
             },
         }
     }
@@ -89,9 +106,9 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
                 decode_controls(bc, src, dst, fast, error)
             }
             result => result,
-        },
-        TablesInner::Custom(custom) => reference::decode(bc, src, dst, custom)
-            .map_err(|_| fast_bcpack::decode(0, &[], &mut [], &Tables::builtin().unwrap().fast_ref()).unwrap_err()),
+        }
+        .map_err(Error::Fast),
+        TablesInner::Custom(custom) => reference::decode(bc, src, dst, custom).map_err(Error::Custom),
     }
 }
 
@@ -104,13 +121,6 @@ impl Tables {
         }
     }
 
-    #[cfg(not(test))]
-    fn fast_ref(&self) -> &fast_bcpack::Tables {
-        match &self.0 {
-            TablesInner::Fast(t) => t,
-            TablesInner::Custom(_) => unreachable!(),
-        }
-    }
 }
 
 /// The reference ignores BC7's reserved control bit and writes the valid
@@ -121,8 +131,8 @@ fn decode_controls(
     src: &[u8],
     dst: &mut [u8],
     tables: &fast_bcpack::Tables,
-    error: Error,
-) -> Result<(), Error> {
+    error: fast_bcpack::Error,
+) -> Result<(), fast_bcpack::Error> {
     let mode = if bc == 6 { Mode::Bc6h } else { Mode::Bc7 };
     let Ok(mut lanes) = rans::decode_slice(src, mode.alphabet_bits(), dst.len() / 8) else {
         return Err(error);

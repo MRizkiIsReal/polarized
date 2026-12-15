@@ -61,6 +61,28 @@ fn tables_and_version_match_reference() {
 }
 
 #[test]
+fn custom_table_errors_preserve_the_decode_failure() {
+    let mut data = vec![0; TABLES_SIZE];
+    for (index, model) in data.chunks_exact_mut(18).take(128).enumerate() {
+        let group = index / 16;
+        for bucket in model.chunks_exact_mut(2).take(group + 2) {
+            bucket.copy_from_slice(&(1u16 << (15 - group)).to_le_bytes());
+        }
+    }
+    let tables = Tables::parse_with(&data, false).unwrap();
+    let TablesInner::Custom(custom) = &tables.0 else { panic!("expected custom tables") };
+    for len in [7, 8] {
+        let mut dst = vec![0xa5; len];
+        let expected = reference::decode(4, &[], &mut dst, custom).unwrap_err();
+        let actual = decode(4, &[], &mut dst, &tables).unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(dst, vec![0xa5; len]);
+    }
+    data[1] = 0;
+    assert!(Tables::parse_with(&data, false).is_err());
+}
+
+#[test]
 fn empty_misaligned_and_unsupported() {
     let pair = Pair::new(false);
     for bc in 0..=u8::MAX {
