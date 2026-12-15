@@ -57,3 +57,19 @@ tools/macos/score-window.py 120 180 bench-logs/render-*.log
 ```
 
 `WINMAC_METAL_FRAME_TIMES` mati secara default. 1% low dihitung dari kebalikan rata-rata 1% interval present game terlama, minimal 100 sampel. P99 mengukur interval present game. GPU p99, waktu layar aktual setelah FG dan latensi input membutuhkan pengukuran lain.
+
+## Lanjutan Fase 3 dan GUI ala Vodka (15 Desember 2026)
+
+| Commit | Perubahan | Verifikasi lokal |
+|---|---|---|
+| `4f0a711` | Backport `WinMac 6fc2810`: hash halaman tekstur Metal 8-lane ILP di `crates/winmac-gpu/src/metal/texture.rs` | `test-wine.sh -p winmac-gpu -- page_hash_keeps_its_markers` lulus |
+| `51f3cff`, `bbbb7b3` | Backport `WinMac faad896`: `WINMAC_PACKET_WINDOW=1` (opt-in, default mati) memperlebar batas gabung batch Metal dari 56.000 ke 88.000 word saat antrean menumpuk (`crates/winmac-gpu/src/metal/queue.rs`) | `backlog_window_only_expands_for_ready_batches` lulus |
+| `c2ce278` | Backport `WinMac 4d93595`: `WINMAC_TRIM_DEFER=1` (opt-in, default mati) menunda cek mip cache saat submit bila lock sibuk hingga 3 kali (`crates/winmac-gpu/src/mips.rs`) | `a_successful_trim_resets_the_deferral_count` lulus |
+| `4b365a9` | Tambah `WINMAC_METAL_AF_MIN=2..16` (opt-in, default mati) di `crates/winmac-gpu/src/descriptor/metal.rs` untuk lantai anisotropic filtering sampler trilinear/anisotropik non-komparasi (sampler shadow/point tetap utuh) | `af_min_floor_lifts_only_non_comparison_trilinear_and_anisotropic_samplers` lulus |
+| `6ae3995` | Perombakan GUI macOS `WinMac.app` mengikuti arsitektur dan sistem token desain `vodka` (`Ember`, `Obsidian`, `Paper`, `Zinc`, `Chalk`, `Ink`), rail kiri 5 tab (`Play`, `Settings` dengan sub-tab, `Saves`, `System`, `Logs`), Facts Bar, Quick Graphics + 3 preset M5 16 GB Series S (`Performance`, `Balanced (M5)`, `Quality (Series S)`), bottom Action Bar persisten, serta ekspos switch Fase 3 (`WINMAC_METAL_AF_MIN`, `WINMAC_METAL_AMBIENT_SHADE_UNROLL`, `WINMAC_PACKET_WINDOW`, `WINMAC_TRIM_DEFER`) | `Build Launcher.command`, `codesign --verify --strict`, `lipo -verify_arch arm64`, `tests/Launcher.swift`, dan 19/19 `tests/Maintenance.swift` lulus |
+
+Suite pasca-perubahan:
+- `cargo test -p winmac-shader -p winmac-core -p winmac-game`: 449 lulus, 0 gagal, 12 diabaikan.
+- `tools/macos/test-wine.sh -p winmac -p winmac-loader -p winmac-game`: 171 lulus, 0 gagal, 3 diabaikan.
+- `WinMac.app`: build arm64 + ad-hoc codesign lulus di Swift 6.4.2 / SDK 27.2.
+- Belum ada sesi gameplay baru dengan executable `.exe`, sehingga metrik FPS kota, 1% low, dan status `B1`–`B11` tetap `OPEN` sampai uji runtime dilakukan.

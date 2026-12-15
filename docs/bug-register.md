@@ -8,6 +8,8 @@ B32 memiliki koreksi cache pada jalur tiled (`96cbc22`) dan eksperimen shader op
 
 Temuan tambahan B43 (pesan error BCPack), B44 (pemilihan MSC dan bridge lama), B45 (struktur tersisa antar tes Wine) dan B46 (nama pipeline pada log ANSI) lulus uji regresi lokal masing-masing di `3074115`, `2b06aed`, `3efaae0` dan `bf6831a`. Bukti dan batas pengujian tercantum dalam laporan Fase 3.
 
+Lanjutan Fase 3 (`4f0a711`, `51f3cff`, `bbbb7b3`, `c2ce278`, `4b365a9`) menambahkan hash halaman tekstur 8-lane, `WINMAC_PACKET_WINDOW`, `WINMAC_TRIM_DEFER`, dan `WINMAC_METAL_AF_MIN` (seluruh switch baru default mati, lulus tes unit native + Wine), serta pembaruan GUI macOS `WinMac.app` bergaya Vodka (`6ae3995`, lulus build arm64 + Launcher/Maintenance tests). Status `B1`–`B11` tetap `OPEN` tanpa sesi runtime `.exe`.
+
 Snapshot: 2026-12-15. Basis kode `polarized` `6feb802` (pengecekan baris memakai `git show 6feb802:<path>`). Prefiks: `P:` = `polarized@6feb802`, `W:` = `sahib453/WinMac@781f76d`, `V:` = `skuza-oss/vodka@8ae22b0`, `L:` = `phase-logs/` (read-only). Referensi tracker dipisah ketat: `larpcity/larp#<n>`, `skuza-oss/vodka#<n>`, `sahib453/WinMac#<n>`. Rincian bukti ada di `docs/astra-research.md`.
 
 Baseline gameplay seluruhnya `BELUM TERUKUR` (executable game belum ada). Angka 77/82/85 % bukan bukti dan bukan kriteria status apa pun.
