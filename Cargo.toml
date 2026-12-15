@@ -66,8 +66,9 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 # Across crates: the title's calls enter winmac-hle and cross into winmac-gpu, and without this nothing is inlined
-# over that line.
+# over that line. codegen-units=1 matches vodka v0.7.4 for tighter hot-path codegen.
 lto = "thin"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p winmac --features diagnostics`),

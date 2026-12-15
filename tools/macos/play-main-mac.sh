@@ -182,9 +182,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # stale would be these: 0 to rule out.
   d WINMAC_WATCH_SUBPAGES 1
   d WINMAC_METAL_TRACK_LEVELS 1
-  # Eight recording threads for the title's render phases instead of five (turns the title's async compute off): about
-  # 1 fps more with the camera swinging, far fewer windows under 20 fps.
-  d WINMAC_SUBRENDER_WORKERS 8
+  # Core-aware recording threads (vodka#2091): 6 on <=12T (M5 base 10-core), 7 on 14T, 8 on 16T+
+  # (turns the title's async compute off). Explicit WINMAC_SUBRENDER_WORKERS=5..8 overrides.
+  d WINMAC_SUBRENDER_WORKERS auto
   # A render target the title did not make for unordered access gets no shader write ahead of need, which lets an Apple
   # GPU compress it losslessly. 0 turns it off.
   d WINMAC_METAL_RT_COMPRESS 1

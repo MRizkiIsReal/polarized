@@ -625,21 +625,37 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `WINMAC_SUBRENDER_WORKERS` asks for, up to `most`.
-fn asked(most: usize) -> Option<usize> {
-    // mac: off unless asked for.
-    let Ok(text) = std::env::var("WINMAC_SUBRENDER_WORKERS") else {
+/// Core-aware default recording-thread count (`vodka#2091`): `6` on <=12T
+/// (e.g. 10-core Apple M5 base), `7` on 14T, `8` on 16T+. Avoids
+/// oversubscribing smaller core pools while keeping async compute off.
+fn default_workers(most: usize, logical_threads: usize) -> Option<usize> {
+    if most <= BUILT {
         return None;
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: WINMAC_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+    }
+    Some((logical_threads / 2).clamp(BUILT + 1, most))
+}
+
+fn resolve_workers(asked: Option<&str>, most: usize, logical_threads: usize) -> Option<usize> {
+    let text = asked?.trim();
+    if text.eq_ignore_ascii_case("auto") {
+        return default_workers(most, logical_threads);
+    }
+    match text.parse::<usize>() {
+        Ok(n) if n <= BUILT => None,
+        Ok(n) if n > most => Some(most),
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("recording threads: WINMAC_SUBRENDER_WORKERS={text} is not auto or {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `WINMAC_SUBRENDER_WORKERS` asks for (`auto` or 5..=`most`).
+fn asked(most: usize) -> Option<usize> {
+    let logical = std::thread::available_parallelism().map_or(8, usize::from);
+    resolve_workers(std::env::var("WINMAC_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -906,5 +922,24 @@ mod tests {
         assert!(refused(&|s| s.particles.uses = &[(0, 3)]));
         assert!(refused(&|s| s.tables = &s.tables[..1]));
         assert!(!refused(&|s| s.added = &[21]));
+    }
+
+    #[test]
+    fn core_aware_subrender_workers_scale_without_oversubscribing() {
+        assert_eq!(default_workers(8, 8), Some(6));
+        assert_eq!(default_workers(8, 10), Some(6));
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(5, 16), None);
+
+        assert_eq!(resolve_workers(None, 8, 10), None);
+        assert_eq!(resolve_workers(Some("auto"), 8, 10), Some(6));
+        assert_eq!(resolve_workers(Some("auto"), 8, 14), Some(7));
+        assert_eq!(resolve_workers(Some("auto"), 8, 16), Some(8));
+        assert_eq!(resolve_workers(Some("8"), 8, 10), Some(8));
+        assert_eq!(resolve_workers(Some("5"), 8, 16), None);
+        assert_eq!(resolve_workers(Some("12"), 8, 10), Some(8));
+        assert_eq!(resolve_workers(Some("bad"), 8, 10), None);
     }
 }
