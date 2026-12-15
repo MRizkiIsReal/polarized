@@ -24,4 +24,18 @@ sed '2s/ intervals_ns=.*//' "$d/trace.log" > "$d/partial.log"
 if "$score" 0 10 "$d/partial.log" 2>/dev/null; then exit 1; fi
 sed 's/ worst_ms=.*//' "$d/run.log" > "$d/old.log"
 "$score" 0 10 "$d/old.log" | grep -F 'worst frame n/a  hitches n/a'
+# B4 pacing analysis: steady 33 ms vs bimodal 25/42 ms alternation
+python3 - "$d/run.log" > "$d/steady.log" <<'PY'
+import sys
+for line in open(sys.argv[1]):
+    print(line.strip(), "intervals_ns=" + str([33_333_333] * 100))
+PY
+"$score" --pacing 0 10 "$d/steady.log" | grep -F 'judder p95 0.00 ms  bimodal no  hist [<=17ms:0 17-25ms:0 25-34ms:200 34-42ms:0 42-50ms:0 >50ms:0]'
+python3 - "$d/run.log" > "$d/judder.log" <<'PY'
+import sys
+for line in open(sys.argv[1]):
+    times = [25_000_000 if j % 2 == 0 else 42_000_000 for j in range(100)]
+    print(line.strip(), "intervals_ns=" + str(times))
+PY
+"$score" --pacing 0 10 "$d/judder.log" | grep -F 'judder p95 17.00 ms  bimodal yes  hist [<=17ms:0 17-25ms:100 25-34ms:0 34-42ms:100 42-50ms:0 >50ms:0]'
 echo "score-window test passed"

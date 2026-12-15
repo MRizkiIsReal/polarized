@@ -16,7 +16,38 @@ import re
 from pathlib import Path
 
 
-def measure(lines, start, end):
+def pacing_summary(raw_intervals):
+    if len(raw_intervals) < 100:
+        return "pacing n/a (need >= 100 intervals with WINMAC_METAL_FRAME_TIMES=1)"
+    ms = [v / 1e6 for v in raw_intervals]
+    ordered = sorted(ms)
+    n = len(ordered)
+    p50 = ordered[(n * 50 - 1) // 100]
+    p95 = ordered[(n * 95 - 1) // 100]
+    p99 = ordered[(n * 99 - 1) // 100]
+    deltas = sorted(abs(b - a) for a, b in zip(ms, ms[1:]))
+    dn = len(deltas)
+    j_p50 = deltas[(dn * 50 - 1) // 100]
+    j_p95 = deltas[(dn * 95 - 1) // 100]
+    big_jumps = sum(1 for d in deltas if d >= 8.0) / dn
+    bimodal = "yes" if (j_p50 > 4.0 or big_jumps >= 0.25) else "no"
+    edges = [(17.0, "<=17"), (25.0, "17-25"), (34.0, "25-34"), (42.0, "34-42"), (50.0, "42-50")]
+    counts = [0] * (len(edges) + 1)
+    for v in ms:
+        for idx, (limit, _) in enumerate(edges):
+            if v <= limit:
+                counts[idx] += 1
+                break
+        else:
+            counts[-1] += 1
+    labels = [label for _, label in edges] + [">50"]
+    hist = " ".join(f"{label}ms:{c}" for label, c in zip(labels, counts))
+    return (f"p50 {p50:.2f} ms  p95 {p95:.2f} ms  p99 {p99:.2f} ms  "
+            f"judder p50 {j_p50:.2f} ms  judder p95 {j_p95:.2f} ms  bimodal {bimodal}  "
+            f"hist [{hist}]")
+
+
+def measure(lines, start, end, pacing=False):
     origin = None
     rows = []
     intervals = []
@@ -58,6 +89,7 @@ def measure(lines, start, end):
     tail = "1% low n/a  frame p99 n/a"
     if intervals and len(intervals) != frames:
         raise ValueError("missing frame intervals in selected window")
+    raw_intervals = list(intervals)
     if len(intervals) >= 100:
         intervals.sort()
         slow = intervals[-((frames + 99) // 100):]
@@ -65,13 +97,17 @@ def measure(lines, start, end):
         tail = f"1% low {1e9 * len(slow) / sum(slow):.2f} fps  frame p99 {p99 / 1e6:.2f} ms"
     peak = "n/a" if None in worst else f"{max(worst):.0f} ms"
     count = "n/a" if None in hitches else str(sum(hitches))
-    return (f"{lo:.2f}–{hi:.2f} s  {frames} frames  {frames / (hi - lo):.2f} fps  "
-            f"GPU {gpu_time / frames:.2f} ms/frame  cumulative GPU errors {rows[-1][3]}  "
-            f"worst frame {peak}  hitches {count}  {tail}")
+    summary = (f"{lo:.2f}–{hi:.2f} s  {frames} frames  {frames / (hi - lo):.2f} fps  "
+               f"GPU {gpu_time / frames:.2f} ms/frame  cumulative GPU errors {rows[-1][3]}  "
+               f"worst frame {peak}  hitches {count}  {tail}")
+    if pacing:
+        return f"{summary}\n  {pacing_summary(raw_intervals)}"
+    return summary
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pacing", action="store_true", help="include frametime percentiles, adjacent-frame judder and 120 Hz bucket histogram")
     parser.add_argument("start", type=float)
     parser.add_argument("end", type=float)
     parser.add_argument("logs", type=Path, nargs="+")
@@ -81,6 +117,6 @@ if __name__ == "__main__":
     for path in args.logs:
         try:
             with path.open(errors="replace") as log:
-                print(path.name, measure(log, args.start, args.end))
+                print(path.name, measure(log, args.start, args.end, pacing=args.pacing))
         except (KeyError, ValueError, OSError) as error:
             parser.error(f"{path}  {error}")
