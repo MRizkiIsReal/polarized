@@ -1,6 +1,6 @@
 # Astra Research — `polarized` di Apple M5 16 GB (Fase 0)
 
-Dokumen ini menyatukan seluruh bukti terverifikasi dari Task 2–9 ditambah verifikasi ulang langsung atas log non-game kepala di `/Users/mhariririzkihabibi/Desktop/myownbuild/phase-logs/`. Fase 0 berarti riset dan rencana saja. Tidak ada build, tidak ada perubahan repo, tidak ada run game.
+Dokumen ini menyatukan seluruh bukti terverifikasi dari Task 2–9 ditambah verifikasi ulang langsung atas log non-game kepala di `~/Desktop/myownbuild/phase-logs/`. Fase 0 berarti riset dan rencana saja. Tidak ada build, tidak ada perubahan repo, tidak ada run game.
 
 Konvensi rujukan:
 
@@ -1173,7 +1173,7 @@ Baris tabel: 30 (5 adegan × 2 mode × 3 run). Tiap tag menghasilkan `bench-logs
 Jalankan dari root checkout `polarized`. Ganti `GAME` dengan path exe sebenarnya.
 
 ```sh
-cd /Users/mhariririzkihabibi/Desktop/myownbuild/polarized
+cd ~/Desktop/myownbuild/polarized
 export GAME='/ISI/PATH/exe-game.exe'
 unset WINMAC_FG_MODE WINMAC_RENDER_SCALE WINMAC_LOW_LATENCY WINMAC_CONSOLE
 ```

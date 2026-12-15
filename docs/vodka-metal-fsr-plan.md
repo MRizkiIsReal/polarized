@@ -1,6 +1,6 @@
 # Plan & Goal Terkunci — `polarized` Metal Native + FSR 4 + Backport `vodka` v0.7.3 (M5 Base 16 GB)
 
-- **Basis kerja:** `/Users/mhariririzkihabibi/Desktop/myownbuild/polarized` (branch `astra/phase-3`, HEAD `45a4035`)
+- **Basis kerja:** `~/Desktop/myownbuild/polarized` (branch `astra/phase-3`, HEAD `45a4035`)
 - **Target perangkat:** MacBook Pro M5 base (10-core GPU, 16 GB UMA, 153 GB/s), profil **Xbox Series S** (`series-x` dilarang di 16 GB)
 - **Keputusan final:**
   - **Jalur grafis:** Metal native (`WINMAC_GPU=metal`), **tanpa CrossOver/D3DMetal**.
@@ -34,7 +34,7 @@
 - **Verifikasi:** `tools/macos/fsr4/smoke.sh` lulus, rebuild bridge Metal (`WINMAC_BUILD_FSR4=1`), `cargo test -p winmac-shader -p winmac-core -p winmac-game`, dan `tools/macos/test-wine.sh`.
 
 ### Fase 2 — Backport Inti Non-NVIDIA `vodka` v0.7.3 (`8ae22b0`)
-- Port komponen dari `/Users/mhariririzkihabibi/Desktop/myownbuild/references/vodka` yang relevan untuk Apple Silicon (skip total DLSS/NGX/Streamline/Reflex DLL):
+- Port komponen dari `~/Desktop/myownbuild/references/vodka` yang relevan untuk Apple Silicon (skip total DLSS/NGX/Streamline/Reflex DLL):
   1. **`fast-bcpack 0.2.0`** + batch tulis DirectStorage 16 MiB (dekompresi tekstur 2× lebih cepat, kurangi stutter berkendara).
   2. **CPU pacing & scheduling:** `PriorityMode::Demand`, `WORKER_QUANTUM=1`, `back_list()` lepas dari queue lock, default 6 subrender worker untuk M5 10-core.
   3. **DirectStorage burst & mip compaction latar:** `RwLock` mip map, heap teardown asinkron dengan bypass saat tekanan memori 16 GB.

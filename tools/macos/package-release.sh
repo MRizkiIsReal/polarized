@@ -9,22 +9,24 @@ out="$PWD/target/release-assets"
 mkdir -p "$out"
 work=$(mktemp -d "$PWD/target/package.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-git archive --format=tar --prefix=WinMac/ HEAD | tar -xf - -C "$work"
-cd "$work/WinMac"
+git archive --format=tar --prefix=Polarized/ HEAD | tar -xf - -C "$work"
+cd "$work/Polarized"
 version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
 [[ $tag == "v$version" ]] || { echo "Expected tag v$version, got $tag" >&2; exit 1; }
 
+# The personal icon (target/Polarized.icns, not in git) ships in the release app when present.
+[ -f "$OLDPWD/target/Polarized.icns" ] && mkdir -p target && cp "$OLDPWD/target/Polarized.icns" target/
 bash "./Build Launcher.command"
 mv target "$work/build"
-[[ $(plutil -extract CFBundleShortVersionString raw WinMac.app/Contents/Info.plist) == "$version" ]]
-lipo WinMac.app/Contents/MacOS/WinMac -verify_arch arm64
+[[ $(plutil -extract CFBundleShortVersionString raw Polarized.app/Contents/Info.plist) == "$version" ]]
+lipo Polarized.app/Contents/MacOS/WinMac -verify_arch arm64
 cd "$work"
-zip="WinMac-$tag-macOS-arm64.zip"
-ditto -c -k --norsrc --noextattr --noqtn --keepParent WinMac "$zip"
+zip="Polarized-$tag-macOS-arm64.zip"
+ditto -c -k --norsrc --noextattr --noqtn --keepParent Polarized "$zip"
 ditto -x -k "$zip" unpacked
 (
-    cd unpacked/WinMac
-    codesign --verify --strict WinMac.app
+    cd unpacked/Polarized
+    codesign --verify --strict Polarized.app
     test -x setup.sh && test -x tools/macos/repro-native.sh || exit 1
     test -f 'START HERE.txt'
     test -f .cargo/config.toml
