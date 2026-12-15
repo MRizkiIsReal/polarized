@@ -5016,6 +5016,9 @@ static NTSTATUS make_graphics(void *p)
                     c.writeMask = (MTLColorWriteMask)(b >> 27 & 15);
                 }
             };
+            // serializeToURL fails for the whole archive on a pipeline that has no
+            // fragment stage or no attachment for one to write.
+            BOOL archivable = a->kind == 1 && fragment && (a->depth || a->stencil || a->colors[0] || a->colors[1] || a->colors[2] || a->colors[3] || a->colors[4] || a->colors[5] || a->colors[6] || a->colors[7]);
             if (a->kind == 1) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
                 d.vertexFunction = first;
@@ -5068,7 +5071,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
                         if (pipeline && !prepared_read_only) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            BOOL added = archivable && [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
                             if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
                             else atomic_fetch_add(&archive_failed, 1);
                             pthread_rwlock_unlock(&archive_lock);
@@ -5102,7 +5105,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline && !prepared_read_only) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                                                        BOOL added = archivable && [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
                             if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
                             else atomic_fetch_add(&archive_failed, 1);
                             pthread_rwlock_unlock(&archive_lock);
@@ -5140,7 +5143,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline && !prepared_read_only) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                                                        BOOL added = archivable && [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
                             if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
                             else atomic_fetch_add(&archive_failed, 1);
                             pthread_rwlock_unlock(&archive_lock);
