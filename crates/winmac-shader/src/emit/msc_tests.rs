@@ -143,3 +143,10 @@ fn writes_the_emitters_mesh_program_for_the_wine_test() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(std::path::Path::new(&dir).join("emitted_ms.dxil"), &ms.dxil).unwrap();
 }
+
+#[test]
+fn compact_export_to_target_two_converts() {
+    let pixel = super::tests::sparse_pixel(0);
+    let Some(result) = convert(&pixel.dxil, 2) else { return };
+    assert!(!result.unwrap().metallib.is_empty());
+}

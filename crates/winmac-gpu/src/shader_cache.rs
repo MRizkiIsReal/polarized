@@ -404,6 +404,14 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if options.direct_mrt {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"direct MRT exports");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`WINMAC_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -670,6 +678,7 @@ pub(crate) fn exact_options(thread_counts: bool) -> winmac_shader::emit::Options
 }
 
 pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
+    static DIRECT_MRT: OnceLock<bool> = OnceLock::new();
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
     // Under Wine (D3DMetal), 64-bit image atomics run under locks: its own
@@ -703,6 +712,9 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
+        direct_mrt: *DIRECT_MRT.get_or_init(|| {
+            std::env::var_os("WINMAC_COMPACT_MRT").is_some_and(|v| v == "0")
+        }),
         f16_host: crate::mac_switches::f16_host(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
@@ -1356,6 +1368,13 @@ mod tests {
         assert!(!rounds_on(true, Some("0")), "0 goes back to the turns");
         assert!(!rounds_on(false, None), "no rounds without the locks");
         assert!(!rounds_on(false, Some("1")), "nor when asked for");
+    }
+
+    #[test]
+    fn the_cache_keys_on_direct_mrt() {
+        let compact = winmac_shader::emit::Options::default();
+        let direct = winmac_shader::emit::Options { direct_mrt: true, ..compact };
+        assert_ne!(translation_build(compact), translation_build(direct));
     }
 
     /// `WINMAC_BVH_MISS` changes the translation, so the cache keys on it;

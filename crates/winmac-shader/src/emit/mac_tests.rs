@@ -74,6 +74,7 @@ fn pixel(words: &[u32], db_shader_control: u32, input_addr: u32) -> NativeProgra
             inputs: vec![],
             input_addr,
             db_shader_control,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -123,6 +124,7 @@ fn lowered_with(
 }
 
 const EARLY: Mac = Mac {
+    direct_mrt: false,
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
@@ -300,6 +302,7 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
+    direct_mrt: false,
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,

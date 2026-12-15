@@ -193,6 +193,8 @@ pub(crate) struct Mac {
     /// four-dword call reaching past the end the same way, dword by dword
     /// (measured, and Metal's bounds-checked pool views). Table and heap views on Metal are not measured.
     pub wide_loads: bool,
+    /// Preserve direct export numbering for comparisons with older translations.
+    pub direct_mrt: bool,
     /// 16-bit float results through the host's conversion, and the fused
     /// `v_fma_f16` as an f32 multiply-add ([`super::host16`],
     /// `emit::Options::f16_host`): the exact forms' results

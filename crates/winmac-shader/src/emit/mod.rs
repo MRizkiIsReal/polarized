@@ -855,6 +855,8 @@ pub struct Options {
     /// four's offset is a constant they all lie below 2^32 from
     /// (`lower::Mac::wide_loads`). The shader cache keys on it. Mac.
     pub wide_loads: bool,
+    /// Preserve direct export numbering for comparisons with older translations.
+    pub direct_mrt: bool,
     /// 16-bit float results are the host's conversion
     /// (`dx.op.legacyF32ToF16`, toward zero by a step back where the
     /// program's MODE asks for that) instead of rounded in integer code,
@@ -1596,6 +1598,7 @@ fn emit_form_with(
             walk: options.halves_walk,
             across: options.halves_across,
             wide_loads: options.wide_loads,
+            direct_mrt: options.direct_mrt,
             f16_host: options.f16_host,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
@@ -1915,6 +1918,7 @@ mod tests {
                     inputs: vec![],
                     input_addr: 1 << 3,
                     db_shader_control: 0,
+                    cb_shader_mask: 0,
                     patches: vec![],
                 },
                 code: words(case).iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2088,6 +2092,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2179,6 +2184,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3058,6 +3064,7 @@ mod tests {
                     }],
                     input_addr,
                     db_shader_control: 0,
+                    cb_shader_mask: 0,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3109,6 +3116,17 @@ mod tests {
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
+        emit_masked_pixel(words, inputs, input_addr, isg1, osg1, 0)
+    }
+
+    fn emit_masked_pixel(
+        words: &[u32],
+        inputs: Vec<crate::native::PsInput>,
+        input_addr: u32,
+        isg1: &[u8],
+        osg1: &[u8],
+        cb_shader_mask: u32,
+    ) -> Result<HostShader, ShaderError> {
         let native = super::NativeProgram {
             stage: super::HwStage::Ps,
             wave64: false,
@@ -3119,6 +3137,7 @@ mod tests {
                 inputs,
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3138,6 +3157,24 @@ mod tests {
             v.validate(&mut out.dxil.clone()).unwrap();
         }
         Ok(out)
+    }
+
+    // The same SV_Target2 program with either packed or logical export numbers.
+    pub(super) fn sparse_pixel(slot: u32) -> HostShader {
+        let target = SigElement {
+            name: "SV_Target".into(), index: 2, kind: 16, comp: 9, interp: 0,
+            row: Some(2), col: 0, cols: 4, usage: 0, half: false,
+        };
+        emit_masked_pixel(
+            &[0xF800_180F | (slot << 4), 0, 0xBF81_0000],
+            vec![], 1 << 8, &rows(&[("SV_Position", 3, false)], true),
+            &container::signature(&[target], false), 0xf00,
+        ).unwrap()
+    }
+
+    #[test]
+    fn compact_and_logical_target_two_emit_identical_dxil() {
+        assert_eq!(sparse_pixel(0).dxil, sparse_pixel(2).dxil);
     }
 
     /// A float4 element per row (16-bit ones declared so in the part).
@@ -3411,6 +3448,7 @@ mod tests {
                     }],
                     input_addr: 2,
                     db_shader_control: 0,
+                    cb_shader_mask: 0,
                     patches: vec![],
                 },
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3486,6 +3524,7 @@ mod tests {
                 }],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3709,6 +3748,7 @@ mod tests {
                 inputs: ps_inputs,
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -3889,7 +3929,7 @@ mod tests {
             vgprs: 8,
             layout: vec![],
             used: vec![],
-            io: StageIo::Ps { inputs: ps_inputs, input_addr: 1 << 1, db_shader_control: 0, patches: vec![] },
+            io: StageIo::Ps { inputs: ps_inputs, input_addr: 1 << 1, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
             code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let element = |name: &str, kind: u8, index: u32, row: u32| SigElement {
@@ -4195,6 +4235,7 @@ mod tests {
                 }],
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
