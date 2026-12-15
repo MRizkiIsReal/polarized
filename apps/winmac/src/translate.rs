@@ -480,6 +480,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let seen = Mutex::new(HashSet::new());
     // Usable cache hits, new translations, and refusals (including cached errors).
     let counts = [const { AtomicUsize::new(0) }; 3];
+    // Why containers were refused: the first line of each error, counted.
+    let reasons = Mutex::new(std::collections::BTreeMap::<String, usize>::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -518,6 +520,10 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     (true, false) => 1,
                                 };
                                 counts[k].fetch_add(1, Ordering::Relaxed);
+                                if let Err(why) = &done {
+                                    let why = why.lines().next().unwrap_or_default();
+                                    *lock(&reasons).entry(why.chars().take(120).collect()).or_default() += 1;
+                                }
                                 tracing::debug!(
                                     hash = %&hash.to_hex()[..16],
                                     ms = one.elapsed().as_millis() as u64,
@@ -564,6 +570,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    let mut reasons: Vec<_> = reasons.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(&a.1));
+    for (why, n) in reasons.iter().take(5) {
+        println!("refused      {n} x {why}");
+    }
     if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
         std::fs::write(path, b"ok")?;
     }
