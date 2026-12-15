@@ -37,6 +37,11 @@ ditto -x -k "$zip" unpacked
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
         tools/macos/tests/Launcher.swift -o "$work/test-launcher"
     "$work/test-launcher"
+    # Two files named Maintenance.swift cannot share one swiftc invocation.
+    cp tools/macos/tests/Maintenance.swift "$work/MaintenanceTests.swift"
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Maintenance.swift \
+        "$work/MaintenanceTests.swift" -o "$work/test-maintenance"
+    "$work/test-maintenance"
 )
 shasum -a 256 "$zip" > "$zip.sha256"
 mv "$zip" "$zip.sha256" "$out/"

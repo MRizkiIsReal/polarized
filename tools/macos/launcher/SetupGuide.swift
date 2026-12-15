@@ -5,6 +5,10 @@ private struct Prerequisites: Sendable {
     let rosetta: Bool
     let brew: Bool
     let freeGB: Int?
+    let formulas: [(String, Bool)]
+
+    /// The formulas setup.sh installs with Homebrew when they are missing.
+    static let wanted = ["rustup", "llvm", "lld", "mingw-w64", "bison", "flex", "pkgconf"]
 
     static func inspect() -> Self {
         func succeeds(_ command: String, _ arguments: [String]) -> Bool {
@@ -18,11 +22,17 @@ private struct Prerequisites: Sendable {
             return process.terminationStatus == 0
         }
         let bytes = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        let bin = Settings.baseEnvironment["PATH"]!.split(separator: ":").map(String.init).first {
+            fm.isExecutableFile(atPath: $0 + "/brew")
+        }
+        // shortcut: a Cellar folder stands in for `brew list --formula`, which setup.sh runs anyway.
+        let cellar = bin.map { URL(fileURLWithPath: $0).deletingLastPathComponent().appendingPathComponent("Cellar") }
         return Self(tools: succeeds("/usr/bin/xcode-select", ["-p"]),
                     rosetta: succeeds("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]),
-                    brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
-                        fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, freeGB: bytes.map { $0 >> 30 })
+                    brew: bin != nil, freeGB: bytes.map { $0 >> 30 },
+                    formulas: wanted.map { name in
+                        (name, cellar.map { fm.fileExists(atPath: $0.appendingPathComponent(name).path) } ?? false)
+                    })
     }
 }
 
@@ -40,28 +50,28 @@ private let originalFolder: String? = {
 struct SetupGuide: View {
     @ObservedObject var s: Session
     let showSession: () -> Void
-    @State private var prerequisites: Prerequisites?
-    @State private var revision = 0
-    @State private var confirm = false
-    @State private var expand = false
+    @LauncherState private var prerequisites: Prerequisites?
+    @LauncherState private var revision = 0
+    @LauncherState private var confirm = false
+    @LauncherState private var expand = false
 
     var body: some View {
         let files = s.checks
         let missing = files.contains { !$0.1 }
         let source = fm.isReadableFile(atPath: root.appendingPathComponent("setup.sh").path)
             && fm.fileExists(atPath: root.appendingPathComponent("Cargo.toml").path)
-        let needsToolkit = !fm.fileExists(atPath: root.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework").path)
+        let needsToolkit = !fm.fileExists(atPath: root.appendingPathComponent(toolkitFile).path)
         Panel {
             HStack {
-                Text(missing ? "Set up WinMac" : "Installed components").font(.title3.bold())
+                Text(missing ? "Set up Polarized" : "Installed components").font(.title3.bold())
                 Spacer()
                 Button("Check again") { revision += 1 }
             }
             if root.path.contains("/AppTranslocation/") {
-                Text("macOS is running a temporary copy of WinMac because the downloaded folder is still quarantined, so WinMac can’t see setup.sh. Quit WinMac, run this in Terminal (adjust the path if you extracted the folder elsewhere), then open WinMac.app again:")
+                Text("macOS is running a temporary copy of Polarized because the downloaded folder is still quarantined, so Polarized can’t see setup.sh. Quit Polarized, run this in Terminal (adjust the path if you extracted the folder elsewhere), then open WinMac.app again:")
                 command("xattr -dr com.apple.quarantine \(originalFolder ?? "~/Downloads/WinMac")")
             } else if !source {
-                Text("WinMac can’t find its source files. Extract the entire WinMac folder to a writable location. Keep WinMac.app beside setup.sh. If you only have the app, download the complete project.")
+                Text("Polarized can’t find its source files. Extract the entire WinMac folder to a writable location. Keep WinMac.app beside setup.sh. If you only have the app, download the complete project.")
                 Link("Get WinMac on GitHub ↗", destination: URL(string: "https://github.com/sahib453/WinMac")!)
             } else {
                 ForEach(files, id: \.0) { name, ok in
@@ -84,6 +94,18 @@ struct SetupGuide: View {
                         if !info.tools { command("xcode-select --install") }
                         row("Homebrew", info.brew)
                         if !info.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                        if info.brew {
+                            let absent = info.formulas.filter { !$0.1 }.map(\.0)
+                            Text(absent.isEmpty ? "Homebrew formulas: all \(info.formulas.count) installed."
+                                 : "Homebrew formulas not installed yet: \(absent.joined(separator: ", ")). setup.sh installs them with Homebrew, so you can run setup now.")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 14) {
+                                ForEach(info.formulas, id: \.0) { name, ok in
+                                    Label(name, systemImage: ok ? "checkmark" : "arrow.down.circle")
+                                        .font(.callout).foregroundStyle(ok ? mint : .secondary)
+                                }
+                            }
+                        }
                         let space = (info.freeGB ?? 15) >= 15 || fm.isExecutableFile(atPath: root.appendingPathComponent("target/wine-cx/bin/wine").path)
                         if let gb = info.freeGB { row("\(gb) GB available on this disk", space) }
                         if needsToolkit {
@@ -98,7 +120,7 @@ struct SetupGuide: View {
                         }
                         Button("Run setup") { confirm = true }
                             .buttonStyle(.borderedProminent)
-                            .disabled(s.running || !info.tools || !info.rosetta || !info.brew || !space || (needsToolkit && s.dmg == nil))
+                            .disabled(s.running || s.changing || !info.tools || !info.rosetta || !info.brew || !space || (needsToolkit && s.dmg == nil))
                     } else {
                         ProgressView("Checking this Mac…")
                     }
@@ -114,7 +136,7 @@ struct SetupGuide: View {
             Button("Cancel", role: .cancel) {}
             Button("Install and build") { s.setup(); showSession() }
         } message: {
-            Text("This runs setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, downloads and builds Wine, and installs the required toolkit components. Allow about an hour and 15 GB for the first build. Keep WinMac open.")
+            Text("This runs setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, downloads and builds Wine, and installs the required toolkit components. Allow about an hour and 15 GB for the first build. Keep Polarized open.")
         }
     }
 

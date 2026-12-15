@@ -1,5 +1,8 @@
 import SwiftUI
 
+// The 27.2 SDK turns `State` into a macro that the CLT toolchain cannot expand; the type itself still works.
+typealias LauncherState<Value> = SwiftUI.State<Value>
+
 let mint = Color(red: 0.38, green: 0.95, blue: 0.77)
 let ink = Color(red: 0.046, green: 0.057, blue: 0.083)
 let slate = Color(red: 0.085, green: 0.102, blue: 0.14)
