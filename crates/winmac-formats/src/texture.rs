@@ -3736,4 +3736,45 @@ mod tests {
             "only {checked} random descriptions were valid"
         );
     }
+
+    // Expected values from the vodka v0.7.1 thick 3D fix (VODKA #991,
+    // larpcity/larp#3845, #4123): each depth slab holds the whole mip chain.
+    #[test]
+    fn thick_3d_slabs_repeat_the_whole_mip_chain() {
+        let d = desc3(Dimension::Tex3d, [128, 128, 64], 8, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        assert_eq!(layout.block, [32, 32, 16]);
+        assert_eq!(layout.slices, 4);
+        assert_eq!(layout.first_tail_mip, 3);
+        assert_eq!(layout.mips[2].offset, 64 * 1024);
+        assert_eq!(layout.mips[1].offset, 128 * 1024);
+        assert_eq!(layout.mips[0].offset, 384 * 1024);
+        assert_eq!(layout.slice_size, 1408 * 1024);
+        assert_eq!(layout.size, 4 * 1408 * 1024);
+        assert_eq!(layout.offset(0, 0, 0, 16).unwrap(), 1792 * 1024);
+        assert_eq!(layout.offset(1, 0, 0, 16).unwrap(), 1536 * 1024);
+    }
+
+    #[test]
+    fn thick_3d_partial_slabs_reserve_whole_chains() {
+        for (depth, slabs) in [(8, 1), (17, 2)] {
+            let d = desc3(Dimension::Tex3d, [64, 64, depth], 7, 4, 1, Swizzle::SW_64KB_S);
+            let layout = Layout::new(&d).unwrap();
+            assert_eq!(layout.slices, slabs);
+            assert_eq!(layout.size, u64::from(slabs) * 0x60000);
+            assert_eq!(layout.offset(0, 0, 0, depth), Err(Error::Invalid));
+            let last = if depth == 8 { 0x20490 } else { 0x80000 };
+            assert_eq!(layout.offset(0, 0, 0, depth - 1).unwrap(), last);
+            let single = Layout::new(&Desc { mips: 1, ..d }).unwrap();
+            assert_eq!(single.slice_size, 0x40000);
+            assert_eq!(single.size, u64::from(slabs) * 0x40000);
+        }
+    }
+
+    #[test]
+    fn thick_3d_bc_blocks_match_gfx10_at_the_far_corner() {
+        let d = desc3(Dimension::Tex3d, [61, 53, 31], 6, 16, 4, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        assert_eq!(layout.offset(0, 15, 13, 30).unwrap(), 0x3fee0);
+    }
 }
