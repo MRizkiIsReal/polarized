@@ -20,7 +20,9 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0):
     # Synthetic pipeline IDs from metal-bridge.sh. GT_ACCEL covers all
     # acceleration structure commands in the encoder, including refits.
     names = {
+        "0xa8b100": "ambient_keep", "0xa8b101": "ambient_mean", "0xa8b102": "ambient_place",
         "0xa8b103": "ambient_gather", "0xa8b104": "ambient_raise",
+        "0xa8b105": "ambient_air", "0xa8b106": "ambient_hold",
         "0xacce10": "metal_acceleration_structures",
         "0xdec0d0": "metal_decode_indices", "0xdec0d1": "metal_decode_positions",
         "0xc0b1e0": "metal_copy_positions", "0x51e3e0": "metal_structure_view",
@@ -36,15 +38,17 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0):
                 shader = shaders.get(handle, handle)
                 key = (shader, binaries.get(handle), groups.get(handle)) if details else shader
                 reports[-1].append((key, float(ms), int(mixed), int(calls)))
-        elif details and "dxil " in line and " fnv " in line:
+        elif "dxil " in line and " fnv " in line:
             match = re.search(r"compute pipeline (0x\w+) dxil (\d+) bytes fnv ([0-9a-f]{16})", line)
             if match:
                 handle, size, fnv = match.groups()
-                binaries[handle] = (fnv, size)
+                if details:
+                    binaries[handle] = (fnv, size)
                 # Metal can reuse an address after a pipeline is released.
                 shaders.pop(handle, None)
                 groups.pop(handle, None)
         elif "compute pipeline made" in line:
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
             match = re.search(r"compute pipeline made handle=(0x\w+) shaders=\[compute (\w+)", line)
             if match:
                 shaders[match[1]] = match[2]
@@ -53,6 +57,7 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0):
                     if shape:
                         groups[match[1]] = "x".join(shape.groups())
         elif "program first seen" in line:
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
             match = re.search(r'program first seen stage="?compute"? hash="?(\w+)"? program=(\S+)', line)
             if match:
                 names[match[1]] = match[2]
