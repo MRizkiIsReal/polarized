@@ -6,4 +6,7 @@
 [ "${WINMAC_CONSOLE:-series-s}" = series-s ] || [ "$(sysctl -n hw.memsize)" -gt $((17 << 30)) ] || {
     echo "WINMAC_CONSOLE=${WINMAC_CONSOLE} is not for 16 GB: use series-s" >&2; exit 2; }
 export WINMAC_CONSOLE="${WINMAC_CONSOLE:-series-s}" WINMAC_SET="${WINMAC_SET:-m5-16gb-seriess}"
+# Default to FSR 4 Lite + MetalFX FG 2x (repro-native.sh falls back cleanly to MetalFX temporal if the FSR 4 bridge is absent).
+export WINMAC_FSR4="${WINMAC_FSR4:-1}" WINMAC_FSR4_MODE="${WINMAC_FSR4_MODE:-lite}"
+export WINMAC_METALFX_FG="${WINMAC_METALFX_FG:-1}"
 exec "$(dirname "$0")/repro-native.sh" "$@"
